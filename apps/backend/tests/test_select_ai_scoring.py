@@ -1,3 +1,9 @@
+import csv
+import json
+from pathlib import Path
+
+import pytest
+
 from apps.backend.app.select_ai.service import SelectAIAnalyticsService, _score_source_match
 
 
@@ -27,6 +33,185 @@ class FakeAnalyticsService(SelectAIAnalyticsService):
                 "columns": ["ACCOUNT_NO", "TRN_DT", "LCY_AMOUNT", "DRCR_IND", "PRODUCT_CODE"],
             },
         ]
+
+
+class FakeSalesAndBankingService(FakeAnalyticsService):
+    def _registered_source_objects(self) -> list[dict[str, object]]:
+        return [
+            {
+                "owner": "FLEXCUBE_DEMO",
+                "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS",
+                "columns": ["ACCOUNT_NO", "TRN_DT", "LCY_AMOUNT", "DRCR_IND", "PRODUCT_CODE"],
+            },
+            {"owner": "SH_DEMO", "name": "SALES", "columns": ["PROD_ID", "QUANTITY_SOLD", "AMOUNT_SOLD"]},
+            {"owner": "SH_DEMO", "name": "PRODUCTS", "columns": ["PROD_ID", "PROD_NAME"]},
+        ]
+
+
+def test_resolve_scoped_objects_prefers_sales_history_with_both_demos() -> None:
+    matches = FakeSalesAndBankingService().resolve_scoped_objects(
+        "¿Cuáles son los tres productos con mayor facturación en las ventas históricas?"
+    )
+
+    assert matches == [{"owner": "SH_DEMO", "name": "SALES"}]
+
+
+@pytest.fixture(params=["minimal", "complete"])
+def ranking_service(request, monkeypatch):
+    data_root = Path(__file__).resolve().parents[3] / "data"
+    sources = []
+    for demo, minimal_table in (
+        ("flexcube_demo", "FLEX_EXT_ACCOUNT_TRANSACTIONS"),
+        ("sh_demo", "SALES"),
+    ):
+        root = data_root / demo
+        manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+        tables = [minimal_table] if request.param == "minimal" else manifest["tables"]
+        for table in tables:
+            with (root / "data" / f"{table}.csv").open(encoding="utf-8-sig", newline="") as stream:
+                sources.append({"owner": manifest["schema"], "name": table, "columns": next(csv.reader(stream))})
+
+    assert len(sources) == (2 if request.param == "minimal" else 67)
+    service = FakeAnalyticsService()
+    monkeypatch.setattr(service, "_registered_source_objects", lambda: sources)
+    return service
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "No muestres los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "No mostrar los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "No incluir los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "No incluyas los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "No listar los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "No enumerar los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "No listes los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "No enumeres los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "Sin listar los productos con mayor facturación en las ventas históricas, ¿qué productos hay?",
+        "Sin enumerar los productos con mayor facturación en las ventas históricas, ¿qué productos hay?",
+        "Sin mostrar los productos con mayor facturación en las ventas históricas, ¿qué productos hay?",
+        "Sin incluir los productos con mayor facturación en las ventas históricas, ¿qué productos hay?",
+        "No me muestres los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "No me incluyas los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "Sin mostrarme los productos con mayor facturación en las ventas históricas, ¿qué productos hay?",
+        "Los productos con mayor facturación en las ventas históricas no me los muestres. ¿Qué productos hay?",
+        "Los productos con mayor facturación en las ventas históricas, no los incluyas. ¿Qué productos hay?",
+        "Los productos con mayor facturación en las ventas históricas, no mostrarlos. ¿Qué productos hay?",
+        "Los productos con mayor facturación en las ventas históricas, no incluirlos. ¿Qué productos hay?",
+        "Los productos con mayor facturación en las ventas históricas: sin mostrarlos, ¿qué productos hay?",
+        "Los productos con mayor facturación en las ventas históricas: sin incluirlos, ¿qué productos hay?",
+        "No me los muestres: los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "No los incluyas: los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "Los productos con mayor facturación en las ventas históricas, no enumerarlos. ¿Qué productos hay?",
+        "No me los listes: los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "¿Qué productos hay? Excluye los tres productos con mayor facturación en las ventas históricas.",
+        "Prescinde de los productos con mayor facturación en las ventas históricas. ¿Qué productos hay?",
+        "Muéstrame el catálogo, sin los productos con mayor facturación en las ventas históricas.",
+        "No quiero que me muestres los productos con mayor facturación en las ventas históricas.",
+        "El informe anterior muestra los productos con mayor facturación en las ventas históricas.",
+        "Los productos con mayor facturación en las ventas históricas.",
+        "Muéstrame los productos con mayor facturación. Las ventas históricas quedan para otro informe.",
+        "La pregunta de ejemplo es «¿Cuáles son los productos con mayor facturación en las ventas históricas?»",
+    ],
+)
+def test_resolve_scoped_objects_preserves_base_without_affirmative_ranking_request(ranking_service, question) -> None:
+    matches = ranking_service.resolve_scoped_objects(question)
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS"}]
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "¿Cuáles son los tres productos con mayor facturación en las ventas históricas?",
+        "Sin usar datos bancarios, muéstrame los tres productos con mayor facturación en las ventas históricas",
+        "No uses datos bancarios. Muéstrame los tres productos con mayor facturación en las ventas históricas.",
+        "Muéstrame los tres productos con mayor facturación en las ventas históricas sin usar datos bancarios.",
+        "No incluir los descuentos. ¿Cuáles son los productos con mayor facturación en las ventas históricas?",
+        "Sin incluir los descuentos, muéstrame los productos con mayor facturación en las ventas históricas.",
+        "No los incluyas. ¿Cuáles son los productos con mayor facturación en las ventas históricas?",
+        "Sin mostrarlos, enumera los productos con mayor facturación en las ventas históricas.",
+        "No uses datos bancarios, muéstrame los productos con mayor facturación en las ventas históricas.",
+        "Por favor, muéstrame los 3 productos con mayor facturación en las ventas históricas.",
+        "No uses datos bancarios; ¿cuáles son los productos con mayor facturación en las ventas históricas?",
+        "Muéstrame los productos con mayor facturación en las ventas históricas. No mostrar los descuentos.",
+        "Muéstrame los productos con mayor facturación en las ventas históricas. Los descuentos van aparte. No los incluyas.",
+    ],
+)
+def test_resolve_scoped_objects_recognizes_affirmative_ranking_request(ranking_service, question) -> None:
+    matches = ranking_service.resolve_scoped_objects(question)
+
+    assert matches == [{"owner": "SH_DEMO", "name": "SALES"}]
+
+
+def test_resolve_scoped_objects_prefers_explicit_banking_table_over_ranking(ranking_service) -> None:
+    matches = ranking_service.resolve_scoped_objects(
+        "¿Cuáles son los productos con mayor facturación en las ventas históricas? "
+        "Usa FLEX_EXT_ACCOUNT_TRANSACTIONS."
+    )
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS"}]
+
+
+def test_resolve_scoped_objects_preserves_banking_product_routing_with_both_demos() -> None:
+    matches = FakeSalesAndBankingService().resolve_scoped_objects(
+        "¿Cuál es el volumen de transacciones por producto?"
+    )
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS"}]
+
+
+def test_resolve_scoped_objects_preserves_core_banking_with_sales_billing_terms() -> None:
+    matches = FakeSalesAndBankingService().resolve_scoped_objects(
+        "En Core Banking, ¿cuál es el volumen de transacciones por producto "
+        "para conciliar la facturación de ventas?"
+    )
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS"}]
+
+
+def test_resolve_scoped_objects_preserves_deposit_maturity_with_sales_billing_terms() -> None:
+    class DepositAndSalesService(FakeAnalyticsService):
+        def _registered_source_objects(self) -> list[dict[str, object]]:
+            return [
+                {"owner": "FLEXCUBE_DEMO", "name": "FLEX_ICTM_TD_DETAILS", "columns": ["LIQD_DATE"]},
+                {"owner": "SH_DEMO", "name": "SALES", "columns": ["PROD_ID", "AMOUNT_SOLD"]},
+            ]
+
+    matches = DepositAndSalesService().resolve_scoped_objects(
+        "En Core Banking, ¿qué depósito vence primero, para planificar la facturación de ventas?"
+    )
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_ICTM_TD_DETAILS"}]
+
+
+def test_resolve_scoped_objects_prefers_explicit_table_over_sales_history() -> None:
+    matches = FakeSalesAndBankingService().resolve_scoped_objects(
+        "¿Cuáles son los tres productos con mayor facturación en las ventas históricas en SH_DEMO.PRODUCTS?"
+    )
+
+    assert matches == [{"owner": "SH_DEMO", "name": "PRODUCTS"}]
+
+
+def test_resolve_scoped_objects_preserves_unusual_charge_with_sales_billing_terms() -> None:
+    class TransactionsAndSalesService(FakeSalesAndBankingService):
+        def _registered_source_objects(self) -> list[dict[str, object]]:
+            return [item for item in super()._registered_source_objects() if item["name"] != "PRODUCTS"]
+
+    matches = TransactionsAndSalesService().resolve_scoped_objects(
+        "¿Qué cargo inusual se registró para revisar la facturación de ventas?"
+    )
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS"}]
+
+
+def test_resolve_scoped_objects_preserves_generic_billing_by_product() -> None:
+    matches = FakeSalesAndBankingService().resolve_scoped_objects(
+        "¿Cuál fue la facturación de ventas por producto?"
+    )
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS"}]
 
 
 def test_score_source_match_prioritizes_explicit_table_name() -> None:
