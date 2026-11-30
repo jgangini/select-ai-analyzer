@@ -248,10 +248,26 @@ class SelectAIScopedProfileMixin:
         if exact_matches:
             return exact_matches[:limit]
 
+        product_terms = {"PRODUCTO", "PRODUCTOS"}
+        if (
+            {"MAYOR", "FACTURACION", "VENTAS", "HISTORICAS"} <= question_tokens
+            and question_tokens & product_terms
+            and not question_tokens & TRANSACTION_INTENT_TOKENS
+            and not preferred_source_object_names(question, question_tokens - product_terms)
+        ):
+            sales_objects = [
+                _source_object_ref(item)
+                for item in objects
+                if item["owner"] == "SH_DEMO" and item["name"] == "SALES"
+            ]
+            if sales_objects:
+                return sales_objects[:limit]
+
         preferred_names = preferred_source_object_names(question, question_tokens)
-        preferred_objects = _objects_named(objects, *preferred_names) if preferred_names else []
-        if preferred_objects:
-            return preferred_objects[:limit]
+        if preferred_names:
+            preferred_objects = _objects_named(objects, *preferred_names)
+            if preferred_objects:
+                return preferred_objects[:limit]
 
         candidate_objects = objects
         scoped_limit = limit

@@ -29,6 +29,87 @@ class FakeAnalyticsService(SelectAIAnalyticsService):
         ]
 
 
+class FakeSalesAndBankingService(FakeAnalyticsService):
+    def _registered_source_objects(self) -> list[dict[str, object]]:
+        return [
+            {
+                "owner": "FLEXCUBE_DEMO",
+                "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS",
+                "columns": ["ACCOUNT_NO", "TRN_DT", "LCY_AMOUNT", "DRCR_IND", "PRODUCT_CODE"],
+            },
+            {"owner": "SH_DEMO", "name": "SALES", "columns": ["PROD_ID", "QUANTITY_SOLD", "AMOUNT_SOLD"]},
+            {"owner": "SH_DEMO", "name": "PRODUCTS", "columns": ["PROD_ID", "PROD_NAME"]},
+        ]
+
+
+def test_resolve_scoped_objects_prefers_sales_history_with_both_demos() -> None:
+    matches = FakeSalesAndBankingService().resolve_scoped_objects(
+        "¿Cuáles son los tres productos con mayor facturación en las ventas históricas?"
+    )
+
+    assert matches == [{"owner": "SH_DEMO", "name": "SALES"}]
+
+
+def test_resolve_scoped_objects_preserves_banking_product_routing_with_both_demos() -> None:
+    matches = FakeSalesAndBankingService().resolve_scoped_objects(
+        "¿Cuál es el volumen de transacciones por producto?"
+    )
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS"}]
+
+
+def test_resolve_scoped_objects_preserves_core_banking_with_sales_billing_terms() -> None:
+    matches = FakeSalesAndBankingService().resolve_scoped_objects(
+        "En Core Banking, ¿cuál es el volumen de transacciones por producto "
+        "para conciliar la facturación de ventas?"
+    )
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS"}]
+
+
+def test_resolve_scoped_objects_preserves_deposit_maturity_with_sales_billing_terms() -> None:
+    class DepositAndSalesService(FakeAnalyticsService):
+        def _registered_source_objects(self) -> list[dict[str, object]]:
+            return [
+                {"owner": "FLEXCUBE_DEMO", "name": "FLEX_ICTM_TD_DETAILS", "columns": ["LIQD_DATE"]},
+                {"owner": "SH_DEMO", "name": "SALES", "columns": ["PROD_ID", "AMOUNT_SOLD"]},
+            ]
+
+    matches = DepositAndSalesService().resolve_scoped_objects(
+        "En Core Banking, ¿qué depósito vence primero, para planificar la facturación de ventas?"
+    )
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_ICTM_TD_DETAILS"}]
+
+
+def test_resolve_scoped_objects_prefers_explicit_table_over_sales_history() -> None:
+    matches = FakeSalesAndBankingService().resolve_scoped_objects(
+        "¿Cuáles son los tres productos con mayor facturación en las ventas históricas en SH_DEMO.PRODUCTS?"
+    )
+
+    assert matches == [{"owner": "SH_DEMO", "name": "PRODUCTS"}]
+
+
+def test_resolve_scoped_objects_preserves_unusual_charge_with_sales_billing_terms() -> None:
+    class TransactionsAndSalesService(FakeSalesAndBankingService):
+        def _registered_source_objects(self) -> list[dict[str, object]]:
+            return [item for item in super()._registered_source_objects() if item["name"] != "PRODUCTS"]
+
+    matches = TransactionsAndSalesService().resolve_scoped_objects(
+        "¿Qué cargo inusual se registró para revisar la facturación de ventas?"
+    )
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS"}]
+
+
+def test_resolve_scoped_objects_preserves_generic_billing_by_product() -> None:
+    matches = FakeSalesAndBankingService().resolve_scoped_objects(
+        "¿Cuál fue la facturación de ventas por producto?"
+    )
+
+    assert matches == [{"owner": "FLEXCUBE_DEMO", "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS"}]
+
+
 def test_score_source_match_prioritizes_explicit_table_name() -> None:
     explicit = _score_source_match(
         "show FLEX_ACTB_ACCBAL_HISTORY",
