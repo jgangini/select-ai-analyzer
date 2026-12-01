@@ -270,6 +270,8 @@ CLAUSE_BOUNDARY_QUESTIONS = [
     pytest.param("y por último preferiría que nos indicaras", SALES, id="peticion-reservada"),
     pytest.param("ni listar", TRANSACTIONS, id="negacion-con-ni"),
     pytest.param("y tampoco listar", TRANSACTIONS, id="negacion-con-tampoco"),
+    pytest.param("y entonces tampoco me mostrarías", TRANSACTIONS, id="negacion-con-adverbio"),
+    pytest.param("y entonces sí que me lo mostrarías", SALES, id="peticion-con-adverbio"),
 ]
 
 

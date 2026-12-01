@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import unicodedata
+from enum import Enum, auto
 from typing import Any
 
 from apps.backend.app.core.select_ai_constants import APP_SCHEMA, SCOPED_PROFILE_LIMIT
@@ -44,9 +45,8 @@ _SALES_CLAUSE_BOUNDARY = re.compile(
     r",[^\S\r\n]*por[^\S\r\n]+favor[^\S\r\n]*(?P<courtesy_end>[,;])|[,;:.!?¿¡\r\n]|\bpero\b",
     re.IGNORECASE,
 )
-_SALES_COORDINATED_NEGATION = re.compile(r"[^\S\r\n]*(?:y[^\S\r\n]+)?(?:ni|tampoco)\b", re.IGNORECASE)
 _SALES_REQUEST_WORDS = re.compile(r"\w+")
-_SALES_NEGATION_WORDS = {"no", "ni", "sin", "tampoco"}
+_SALES_COORDINATED_NEGATION_WORDS = {"ni", "tampoco"}
 _SALES_OBJECT_WORDS = {
     "el", "la", "los", "las", "un", "una", "unos", "unas",
     "este", "esta", "estos", "estas", "ese", "esa", "esos", "esas",
@@ -63,7 +63,13 @@ _SALES_REQUEST_VERB = re.compile(
 )
 
 
-def _starts_sales_request(question: str, start: int) -> bool:
+class _SalesClausePrefix(Enum):
+    REQUEST = auto()
+    COORDINATED_NEGATION = auto()
+    OTHER = auto()
+
+
+def _sales_clause_prefix(question: str, start: int) -> _SalesClausePrefix:
     # Inspect the clause prefix in order. A verb inside a negated object does
     # not open a request, and a modal can be followed by an explicit negation.
     boundary = _SALES_CLAUSE_BOUNDARY.search(question, start)
@@ -71,24 +77,28 @@ def _starts_sales_request(question: str, start: int) -> bool:
     has_modal = False
     for match in _SALES_REQUEST_WORDS.finditer(question, start, end):
         word = match.group().lower()
-        if word in _SALES_NEGATION_WORDS:
-            return False
+        if word in _SALES_COORDINATED_NEGATION_WORDS:
+            return _SalesClausePrefix.COORDINATED_NEGATION
+        if word in {"no", "sin"}:
+            return _SalesClausePrefix.OTHER
         if word in _SALES_OBJECT_WORDS:
-            return has_modal
+            break
         if _SALES_REQUEST_VERB.fullmatch(word):
-            return True
+            return _SalesClausePrefix.REQUEST
         has_modal = has_modal or word in _SALES_REQUEST_MODALS
-    return has_modal
+    return _SalesClausePrefix.REQUEST if has_modal else _SalesClausePrefix.OTHER
 
 
 def _sales_exclusion_end(question: str, start: int) -> int:
     for boundary in _SALES_CLAUSE_BOUNDARY.finditer(question, start):
-        # The courtesy aside can interrupt the exclusion or precede a new clause.
         courtesy_end = boundary.group("courtesy_end")
-        if courtesy_end == "," and not _starts_sales_request(question, boundary.end()):
-            continue
-        if courtesy_end == ";" and _SALES_COORDINATED_NEGATION.match(question, boundary.end()):
-            continue
+        if (courtesy_end or boundary.group()) in {",", ";"}:
+            prefix = _sales_clause_prefix(question, boundary.end())
+            if prefix is _SalesClausePrefix.COORDINATED_NEGATION:
+                continue
+            # A courtesy aside with commas can interrupt the excluded object.
+            if courtesy_end == "," and prefix is not _SalesClausePrefix.REQUEST:
+                continue
         return boundary.start()
     return len(question)
 
