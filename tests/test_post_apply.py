@@ -18,6 +18,16 @@ from deploy.hooks import post_apply
 
 
 class PostApplyTests(unittest.TestCase):
+    def test_cleanup_pending_waits_without_resending_the_payload(self):
+        pending = CompletedProcess([], 0, b'{"state":"cleanup_pending"}', b"")
+        completed = CompletedProcess([], 0, b'{"state":"succeeded"}', b"")
+        with patch.object(post_apply, "transfer", side_effect=[pending, pending, completed]) as transfer:
+            with patch.object(post_apply.time, "sleep"):
+                post_apply.provision("192.0.2.10", Path("fixture.pem"), ["trusted-pin"], b"synthetic")
+        self.assertEqual(transfer.call_args_list, [
+            call("192.0.2.10", Path("fixture.pem"), "trusted-pin", "status.json"),
+        ] * 3)
+
     def test_worker_preflight_uses_only_context_and_writes_sanitized_result(self):
         key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "A" * 42 + "/"
         valid = {

@@ -142,6 +142,8 @@ cat >/etc/systemd/system/select-ai-analyzer-bootstrap.service <<'UNIT'
 Description=Configure Select AI Analyzer
 Requires=docker.service
 After=docker.service
+StartLimitIntervalSec=60s
+StartLimitBurst=4
 
 [Service]
 Type=oneshot
@@ -149,6 +151,8 @@ User=opc
 Group=opc
 UMask=0077
 ExecStart=/bin/bash /opt/cloudtechnext/select-ai-analyzer/terraform/templatefile/configure_app.sh
+RestartForceExitStatus=75
+RestartSec=5s
 TimeoutStartSec=25min
 TimeoutStopSec=1min
 UNIT

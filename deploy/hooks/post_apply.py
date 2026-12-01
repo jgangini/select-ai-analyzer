@@ -157,7 +157,7 @@ def status(result):
     if result.returncode != 0:
         return None
     value = json.loads(result.stdout)
-    if not isinstance(value, dict) or value.get("state") not in {"succeeded", "failed"}:
+    if not isinstance(value, dict) or value.get("state") not in {"succeeded", "failed", "cleanup_pending"}:
         raise BootstrapError("The VM returned an invalid bootstrap status.")
     return value["state"]
 
@@ -178,16 +178,18 @@ def provision(host, key_path, pins, payload):
         return
     if existing == "failed":
         raise BootstrapError("VM setup already failed; inspect its select-ai-analyzer-bootstrap journal.")
-    partial = f"incoming/payload-{secrets.token_hex(16)}.part"
-    try:
-        if transfer(host, key_path, pin, partial, payload).returncode:
-            raise BootstrapError("Verified SFTP could not deliver the private application setup payload.")
-    except BaseException:
-        # The VM also expires abandoned staging files if the connection cannot be restored.
-        with suppress(OSError, subprocess.SubprocessError):
-            transfer(host, key_path, pin, partial, remove=True)
-        raise
+    if existing != "cleanup_pending":
+        partial = f"incoming/payload-{secrets.token_hex(16)}.part"
+        try:
+            if transfer(host, key_path, pin, partial, payload).returncode:
+                raise BootstrapError("Verified SFTP could not deliver the private application setup payload.")
+        except BaseException:
+            # The VM also expires abandoned staging files if the connection cannot be restored.
+            with suppress(OSError, subprocess.SubprocessError):
+                transfer(host, key_path, pin, partial, remove=True)
+            raise
     deadline = time.monotonic() + BOOTSTRAP_TIMEOUT_SECONDS
+    cleanup_pending = existing == "cleanup_pending"
     while time.monotonic() < deadline:
         receipt = transfer(host, key_path, pin, "status.json")
         state = status(receipt)
@@ -195,9 +197,12 @@ def provision(host, key_path, pins, payload):
             return
         if state == "failed":
             raise BootstrapError("VM setup failed; inspect its select-ai-analyzer-bootstrap journal.")
-        if receipt.returncode not in {7, 28, 78}:
+        cleanup_pending |= state == "cleanup_pending"
+        if receipt.returncode not in {0, 7, 28, 78}:
             raise BootstrapError("Could not read application setup status over verified SFTP.")
         time.sleep(5)
+    if cleanup_pending:
+        raise BootstrapError("Timed out waiting for cleanup of the verified application setup.")
     raise BootstrapError("Timed out waiting for application login and selected demo checks.")
 
 

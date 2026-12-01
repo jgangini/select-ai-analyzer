@@ -153,7 +153,10 @@ class ManagedBootstrapTests(unittest.TestCase):
     def test_completed_installation_is_preserved_without_rerunning_setup(self):
         self.check_bootstrap(fail_login=False, previous_runtime=True, completed=True)
 
-    def check_bootstrap(self, *, fail_login, previous_runtime=False, abort=False, completed=False):
+    def test_cleanup_failure_retries_without_reinstalling_or_uploading(self):
+        self.check_bootstrap(fail_login=False, previous_runtime=True, fail_cleanup=True)
+
+    def check_bootstrap(self, *, fail_login, previous_runtime=False, abort=False, completed=False, fail_cleanup=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             inbox, runtime, staging = (root / name for name in ("inbox", "runtime", "local"))
@@ -213,7 +216,36 @@ class ManagedBootstrapTests(unittest.TestCase):
                 environment["FAIL_LOGIN"] = "1"
             if abort:
                 environment["ABORT_BOOTSTRAP"] = "1"
+            if fail_cleanup:
+                fake_rm = root / "rm"
+                fake_rm.write_text(
+                    '#!/bin/bash\n'
+                    'if [ "${FAIL_CLEANUP:-}" = 1 ]; then\n'
+                    '  for path in "$@"; do\n'
+                    '    case "$path" in */.bootstrap.*) exit 1 ;; esac\n'
+                    '  done\n'
+                    'fi\n'
+                    'exec /bin/rm "$@"\n'
+                )
+                fake_rm.chmod(0o700)
+                environment["FAIL_CLEANUP"] = "1"
             result = subprocess.run(["bash"], input=script, text=True, capture_output=True, env=environment, timeout=30)
+            if fail_cleanup:
+                self.assertEqual(result.returncode, 75, result.stderr)
+                self.assertFalse(payload_path.exists())
+                self.assertEqual(json.loads((inbox / "status.json").read_text()), {"state": "cleanup_pending"})
+                self.assertTrue((staging / "select-ai-analyzer-setup.done").is_file())
+                self.assertEqual(len(list(runtime.glob(".bootstrap.*"))), 1)
+                committed = {
+                    path: value for path, value in runtime_snapshot().items()
+                    if not path.parts[0].startswith(".bootstrap.")
+                }
+                summary_before_retry = (inbox / "automation-summary.json").read_bytes()
+                del environment["FAIL_CLEANUP"]
+                result = subprocess.run(["bash"], input=script, text=True, capture_output=True, env=environment, timeout=30)
+                self.assertEqual(runtime_snapshot(), committed)
+                self.assertEqual((inbox / "automation-summary.json").read_bytes(), summary_before_retry)
+                self.assertFalse((root / "container-actions").exists())
             self.assertEqual(result.returncode, 143 if abort else int(fail_login), result.stderr)
             self.assertFalse(payload_path.exists())
             status = json.loads((inbox / "status.json").read_text())
@@ -241,10 +273,13 @@ class ManagedBootstrapTests(unittest.TestCase):
                     self.assertEqual(path.stat().st_mode & 0o777, 0o600)
                 for path in (runtime / "keys", runtime / "wallet"):
                     self.assertEqual(path.stat().st_mode & 0o777, 0o700)
-                self.assertEqual(set(runtime_snapshot()) - set(before), {
+                installed_files = {
                     Path("keys/key.pem"), Path("wallet/tnsnames.ora"), Path("data/runtime"),
                     Path("data/runtime/db_connection.json"),
-                })
+                }
+                after = runtime_snapshot()
+                self.assertTrue(installed_files <= after.keys())
+                self.assertEqual(set(after) - set(before), installed_files - before.keys())
                 summary = json.loads((inbox / "automation-summary.json").read_text())
                 self.assertTrue(summary["login_verified"])
                 self.assertEqual(summary["verified_demo_queries"], ["SH_DEMO"])

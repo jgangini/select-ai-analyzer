@@ -19,11 +19,25 @@ finish() {
   local exit_code="$?"
   trap - EXIT
   trap '' TERM INT
-  rm -f -- "$PAYLOAD" || exit_code=1
   local state=failed
-  if [ "$exit_code" -eq 0 ]; then
-    state=succeeded
-  elif [ "$snapshot_ready" -eq 1 ]; then
+  if [ -f "$SETUP_DONE" ]; then
+    # Login and demo checks have committed. Retry only cleanup, including after a service restart.
+    if rm -f -- "$PAYLOAD" && sudo rm -rf -- "$RUNTIME_DIR"/.bootstrap.???????? 2>/dev/null; then
+      state=succeeded
+      exit_code=0
+    else
+      printf 'Verified setup is waiting for private files to be removed.\n' >&2
+      state=cleanup_pending
+      exit_code=75
+    fi
+  else
+    rm -f -- "$PAYLOAD" || exit_code=1
+    # Exit 75 is reserved for cleanup of committed setup.
+    if [ "$exit_code" -eq 0 ] || [ "$exit_code" -eq 75 ]; then
+      exit_code=1
+    fi
+  fi
+  if [ "$state" = failed ] && [ "$snapshot_ready" -eq 1 ]; then
     # Stop Docker exec processes before restoring the bind-mounted files.
     if timeout 15s sudo docker stop --time 5 select-ai-analyzer >/dev/null; then
       local name
@@ -46,8 +60,8 @@ finish() {
     rm -f -- "$BOOTSTRAP_DIR/automation-summary.json"
     sudo rm -f -- "$SETUP_DONE"
   fi
-  if [ -n "$backup" ] && [ "$restore_failed" -eq 0 ]; then
-    sudo rm -rf -- "$backup" || { state=failed; exit_code=1; }
+  if [ "$state" = failed ] && [ -n "$backup" ] && [ "$restore_failed" -eq 0 ]; then
+    sudo rm -rf -- "$backup" || exit_code=1
   fi
   local status_tmp
   status_tmp=$(mktemp "$BOOTSTRAP_DIR/status.XXXXXXXX")
