@@ -262,6 +262,16 @@ COMPOUND_QUESTIONS = [
     ),
 ]
 
+CLAUSE_BOUNDARY_QUESTIONS = [
+    pytest.param("y ahora sí que me gustaría que me mostraras", SALES, id="peticion-subordinada"),
+    pytest.param("y mejor muéstrame", SALES, id="peticion-con-mejor"),
+    pytest.param("y también podrías mostrar", SALES, id="peticion-con-tambien"),
+    pytest.param("y ahora sí que mejor nos puedes mostrar", SALES, id="peticion-con-enfasis-y-mejor"),
+    pytest.param("y por último preferiría que nos indicaras", SALES, id="peticion-reservada"),
+    pytest.param("ni listar", TRANSACTIONS, id="negacion-con-ni"),
+    pytest.param("y tampoco listar", TRANSACTIONS, id="negacion-con-tampoco"),
+]
+
 
 @pytest.mark.parametrize("size", [2, 67])
 @pytest.mark.parametrize("form", ["NFC", "facturacion-nfd", "NFD"])
@@ -297,3 +307,31 @@ def test_sales_ranking_preserves_compound_question_routing(
     service = CatalogService(synthetic_catalog(size))
 
     assert service.resolve_scoped_objects(question_form(question, form)) == [expected]
+
+
+@pytest.mark.parametrize("size", [2, 67])
+@pytest.mark.parametrize("form", ["NFC", "NFD"])
+@pytest.mark.parametrize("delimiter", [",", ";"], ids=["coma", "punto-y-coma"])
+@pytest.mark.parametrize(("clause", "expected"), CLAUSE_BOUNDARY_QUESTIONS)
+def test_sales_ranking_respects_exclusion_clause_boundaries(
+    size: int, form: str, delimiter: str, clause: str, expected: dict[str, str]
+) -> None:
+    question = f"No mostrar datos bancarios, por favor{delimiter} {clause} los tres {RANKING}."
+    service = CatalogService(synthetic_catalog(size))
+
+    assert service.resolve_scoped_objects(question_form(question, form)) == [expected]
+
+
+@pytest.mark.parametrize("size", [2, 67])
+@pytest.mark.parametrize("form", ["NFC", "NFD"])
+@pytest.mark.parametrize("article", ["los ", ""], ids=["con-articulo", "sin-articulo"])
+def test_sales_ranking_keeps_negated_object_with_relative_clause(
+    size: int, form: str, article: str
+) -> None:
+    question = (
+        f"No muestres, por favor, {article}productos que puedas mostrar "
+        "con mayor facturación en las ventas históricas. ¿Qué productos hay?"
+    )
+    service = CatalogService(synthetic_catalog(size))
+
+    assert service.resolve_scoped_objects(question_form(question, form)) == [TRANSACTIONS]

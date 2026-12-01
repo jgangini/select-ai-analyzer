@@ -36,32 +36,75 @@ ACCOUNT_COLUMNS = {"ACCOUNT", "ACCOUNT_NO", "AC_NO", "CUST_AC_NO", "TXN_ACC", "R
 AMOUNT_COLUMNS = {"AMOUNT", "LCY_AMOUNT", "FCY_AMOUNT", "TXN_AMOUNT", "TRANS_AMOUNT", "ACC_CCY_AMT", "INSTRUMENT_AMT"}
 DATE_COLUMNS = {"TRN_DT", "VALUE_DATE", "TXN_INIT_DATE", "TRANS_DATE", "BKG_DATE", "BOOK_DATE"}
 _SALES_RANKING_PRODUCT_TERMS = {"PRODUCTO", "PRODUCTOS"}
-_SALES_RANKING_EXCLUSION = re.compile(
-    r"""
-    \b(?:no\s+(?:muestres|mostrar|incluir|listar|enumerar)|sin\s+mostrar|excluye)\b
-    (?:
-        ,[^\S\r\n]*por[^\S\r\n]+favor[^\S\r\n]*,
-        # A courtesy aside can introduce a new request after its closing comma.
-        (?![^\S\r\n]*(?:y[^\S\r\n]+)?
-            (?:(?:ahora|luego|después|entonces)[^\S\r\n]+)?
-            (?:sí[^\S\r\n]+(?:que[^\S\r\n]+)?)?
-            (?:(?:me|nos)[^\S\r\n]+)?
-            (?:muestra|muéstra(?:me|nos)|mostrar|muestre|lista|listar|liste|
-               enumera|enumerar|enumere|incluye|incluir|incluya|dime|dinos|dame|danos|
-               presenta|indica|quiero|necesito|puedes|puede|podrías|podría)\b)
-        | (?!\bpero\b)[^,;:.!?¿¡\r\n]
-    )*
-    """,
-    re.IGNORECASE | re.VERBOSE,
+_SALES_RANKING_EXCLUSION_START = re.compile(
+    r"\b(?:no\s+(?:muestres|mostrar|incluir|listar|enumerar)|sin\s+mostrar|excluye)\b",
+    re.IGNORECASE,
 )
+_SALES_CLAUSE_BOUNDARY = re.compile(
+    r",[^\S\r\n]*por[^\S\r\n]+favor[^\S\r\n]*(?P<courtesy_end>[,;])|[,;:.!?¿¡\r\n]|\bpero\b",
+    re.IGNORECASE,
+)
+_SALES_COORDINATED_NEGATION = re.compile(r"[^\S\r\n]*(?:y[^\S\r\n]+)?(?:ni|tampoco)\b", re.IGNORECASE)
+_SALES_REQUEST_WORDS = re.compile(r"\w+")
+_SALES_NEGATION_WORDS = {"no", "ni", "sin", "tampoco"}
+_SALES_OBJECT_WORDS = {
+    "el", "la", "los", "las", "un", "una", "unos", "unas",
+    "este", "esta", "estos", "estas", "ese", "esa", "esos", "esas",
+    "datos", "producto", "productos", "venta", "ventas",
+}
+_SALES_REQUEST_MODALS = {"quiero", "necesito", "puedes", "puede", "podrías", "podría"}
+_SALES_REQUEST_VERB = re.compile(
+    r"""
+    muestr(?:a|es?) | muéstra(?:me|nos)
+    | (?:mostr|list|enumer|present|indic)(?:a|es?|ar(?:me|nos|a[sn]?|se[sn]?|ía[sn]?)?)
+    | inclu(?:ye|ya|ir) | dime | dinos | dame | danos
+    """,
+    re.VERBOSE,
+)
+
+
+def _starts_sales_request(question: str, start: int) -> bool:
+    # Inspect the clause prefix in order. A verb inside a negated object does
+    # not open a request, and a modal can be followed by an explicit negation.
+    boundary = _SALES_CLAUSE_BOUNDARY.search(question, start)
+    end = boundary.start() if boundary else len(question)
+    has_modal = False
+    for match in _SALES_REQUEST_WORDS.finditer(question, start, end):
+        word = match.group().lower()
+        if word in _SALES_NEGATION_WORDS:
+            return False
+        if word in _SALES_OBJECT_WORDS:
+            return has_modal
+        if _SALES_REQUEST_VERB.fullmatch(word):
+            return True
+        has_modal = has_modal or word in _SALES_REQUEST_MODALS
+    return has_modal
+
+
+def _sales_exclusion_end(question: str, start: int) -> int:
+    for boundary in _SALES_CLAUSE_BOUNDARY.finditer(question, start):
+        # The courtesy aside can interrupt the exclusion or precede a new clause.
+        courtesy_end = boundary.group("courtesy_end")
+        if courtesy_end == "," and not _starts_sales_request(question, boundary.end()):
+            continue
+        if courtesy_end == ";" and _SALES_COORDINATED_NEGATION.match(question, boundary.end()):
+            continue
+        return boundary.start()
+    return len(question)
 
 
 def _requests_sales_history_ranking(question: str, question_tokens: set[str]) -> bool:
     normalized_question = unicodedata.normalize("NFC", str(question or ""))
-    affirmative_question, exclusions = _SALES_RANKING_EXCLUSION.subn(" ", normalized_question)
-    ranking_tokens = _tokenize_for_match(affirmative_question) if exclusions else question_tokens
-    return {"MAYOR", "FACTURACION", "VENTAS", "HISTORICAS"} <= ranking_tokens and bool(
-        ranking_tokens & _SALES_RANKING_PRODUCT_TERMS
+    parts = []
+    cursor = 0
+    while exclusion := _SALES_RANKING_EXCLUSION_START.search(normalized_question, cursor):
+        parts.append(normalized_question[cursor:exclusion.start()])
+        cursor = _sales_exclusion_end(normalized_question, exclusion.end())
+    if parts:
+        parts.append(normalized_question[cursor:])
+        question_tokens = _tokenize_for_match(" ".join(parts))
+    return {"MAYOR", "FACTURACION", "VENTAS", "HISTORICAS"} <= question_tokens and bool(
+        question_tokens & _SALES_RANKING_PRODUCT_TERMS
     )
 
 
