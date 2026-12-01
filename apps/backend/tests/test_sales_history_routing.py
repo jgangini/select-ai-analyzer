@@ -1,0 +1,123 @@
+import unicodedata
+
+import pytest
+
+from apps.backend.app.select_ai.service import SelectAIAnalyticsService
+
+
+SALES = {"owner": "SH_DEMO", "name": "SALES"}
+TRANSACTIONS = {"owner": "FLEXCUBE_DEMO", "name": "FLEX_EXT_ACCOUNT_TRANSACTIONS"}
+PRODUCTS = {"owner": "SH_DEMO", "name": "PRODUCTS"}
+DEPOSITS = {"owner": "FLEXCUBE_DEMO", "name": "FLEX_ICTM_TD_DETAILS"}
+
+RANKING = "productos con mayor facturación en las ventas históricas"
+EXCLUDED = f"No muestres los {RANKING}."
+REGRESSION = f"{EXCLUDED} ¿Qué productos hay?"
+AFFIRMATIVE = f"¿Cuáles son los tres {RANKING}?"
+
+
+class CatalogService(SelectAIAnalyticsService):
+    def __init__(self, catalog: list[dict[str, object]]) -> None:
+        self.catalog = catalog
+
+    def _registered_source_objects(self) -> list[dict[str, object]]:
+        return self.catalog
+
+
+def synthetic_catalog(size: int) -> list[dict[str, object]]:
+    catalog = [
+        {**TRANSACTIONS, "columns": ["ACCOUNT_NO", "TRN_DT", "LCY_AMOUNT", "DRCR_IND", "PRODUCT_CODE"]},
+        {**SALES, "columns": ["PROD_ID", "QUANTITY_SOLD", "AMOUNT_SOLD"]},
+    ]
+    if size == 2:
+        return catalog
+    return [
+        *catalog,
+        {**PRODUCTS, "columns": ["PROD_ID", "PROD_NAME"]},
+        {**DEPOSITS, "columns": ["REFERENCE_NO", "LIQD_DATE"]},
+        *[
+            {"owner": "FLEXCUBE_DEMO", "name": f"FIXTURE_{index:02d}", "columns": ["ID"]}
+            for index in range(1, size - len(catalog) - 1)
+        ],
+    ]
+
+
+def question_form(question: str, form: str) -> str:
+    if form == "facturacion-nfd":
+        return question.replace("facturación", unicodedata.normalize("NFD", "facturación"))
+    return unicodedata.normalize(form, question)
+
+
+EXCLUSION_QUESTIONS = {
+    "no-muestres": REGRESSION,
+    "sin-mostrar": f"¿Qué productos hay, sin mostrar los {RANKING}?",
+    "excluye": f"Excluye los {RANKING}: ¿Qué productos hay?",
+    "no-mostrar": f"No mostrar los {RANKING}; ¿Qué productos hay?",
+    "no-incluir": f"No incluir los {RANKING}\n¿Qué productos hay?",
+    "no-listar": f"No listar los {RANKING}. ¿Qué productos hay?",
+    "no-enumerar": f"No enumerar los {RANKING}. ¿Qué productos hay?",
+}
+CONTROL_QUESTIONS = [
+    pytest.param(AFFIRMATIVE, SALES, id="ranking"),
+    pytest.param(f"Sin usar datos bancarios, {AFFIRMATIVE}", SALES, id="ranking-sin-datos-bancarios"),
+    pytest.param(f"No mostrar datos bancarios. {AFFIRMATIVE}", SALES, id="ranking-no-mostrar-datos"),
+    pytest.param(
+        question_form(f"No mostrar datos bancarios; {AFFIRMATIVE}", "NFD"),
+        SALES,
+        id="ranking-no-mostrar-datos-punto-y-coma-nfd",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, muestra los tres {RANKING}.",
+        SALES,
+        id="ranking-no-mostrar-datos-coma",
+    ),
+    pytest.param(
+        f"{EXCLUDED.removesuffix('.')}; ¿Qué productos hay?",
+        TRANSACTIONS,
+        id="exclusion-no-muestres-punto-y-coma",
+    ),
+    pytest.param(f"{EXCLUDED} ¿Qué productos hay en SH_DEMO.SALES?", SALES, id="exclusion-con-sales-explicita"),
+    pytest.param(
+        f"{AFFIRMATIVE} Usa FLEXCUBE_DEMO.FLEX_EXT_ACCOUNT_TRANSACTIONS.",
+        TRANSACTIONS,
+        id="ranking-con-transacciones-explicita",
+    ),
+    pytest.param("¿Cuál es el volumen de transacciones por producto?", TRANSACTIONS, id="transacciones"),
+    pytest.param("¿Qué cargo inusual se registró para revisar la facturación de ventas?", TRANSACTIONS, id="cargo"),
+    pytest.param(f"{EXCLUDED} ¿Qué cargo inusual se registró?", TRANSACTIONS, id="exclusion-con-cargo"),
+    pytest.param(
+        f"¿Qué cargo inusual se registró, excluye los {RANKING}?",
+        TRANSACTIONS,
+        id="cargo-con-exclusion-inline",
+    ),
+]
+LARGE_CATALOG_CONTROLS = [
+    pytest.param("¿Qué depósito vence primero?", DEPOSITS, id="vencimiento"),
+    pytest.param(f"{EXCLUDED} ¿Qué depósito vence primero?", DEPOSITS, id="exclusion-con-vencimiento"),
+    pytest.param(f"{EXCLUDED} ¿Qué productos hay en SH_DEMO.PRODUCTS?", PRODUCTS, id="exclusion-con-products-explicita"),
+]
+
+
+@pytest.mark.parametrize("size", [2, 67])
+@pytest.mark.parametrize("form", ["NFC", "facturacion-nfd", "NFD"])
+@pytest.mark.parametrize("variant", EXCLUSION_QUESTIONS)
+def test_excluded_sales_ranking_follows_standard_routing(size: int, form: str, variant: str) -> None:
+    service = CatalogService(synthetic_catalog(size))
+    question = question_form(EXCLUSION_QUESTIONS[variant], form)
+
+    assert service.resolve_scoped_objects(question) == [TRANSACTIONS]
+
+
+@pytest.mark.parametrize("size", [2, 67])
+@pytest.mark.parametrize(("question", "expected"), CONTROL_QUESTIONS)
+def test_sales_ranking_preserves_routing_controls(size: int, question: str, expected: dict[str, str]) -> None:
+    service = CatalogService(synthetic_catalog(size))
+
+    assert service.resolve_scoped_objects(question) == [expected]
+
+
+@pytest.mark.parametrize(("question", "expected"), LARGE_CATALOG_CONTROLS)
+def test_sales_ranking_preserves_other_demo_tables(question: str, expected: dict[str, str]) -> None:
+    service = CatalogService(synthetic_catalog(67))
+
+    assert service.resolve_scoped_objects(question) == [expected]

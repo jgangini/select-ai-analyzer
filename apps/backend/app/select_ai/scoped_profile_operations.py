@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any
 
 from apps.backend.app.core.select_ai_constants import APP_SCHEMA, SCOPED_PROFILE_LIMIT
@@ -33,6 +34,19 @@ from apps.backend.app.select_ai.value_serialization import _read_lob
 ACCOUNT_COLUMNS = {"ACCOUNT", "ACCOUNT_NO", "AC_NO", "CUST_AC_NO", "TXN_ACC", "RELATED_ACCOUNT"}
 AMOUNT_COLUMNS = {"AMOUNT", "LCY_AMOUNT", "FCY_AMOUNT", "TXN_AMOUNT", "TRANS_AMOUNT", "ACC_CCY_AMT", "INSTRUMENT_AMT"}
 DATE_COLUMNS = {"TRN_DT", "VALUE_DATE", "TXN_INIT_DATE", "TRANS_DATE", "BKG_DATE", "BOOK_DATE"}
+_SALES_RANKING_PRODUCT_TERMS = {"PRODUCTO", "PRODUCTOS"}
+_SALES_RANKING_EXCLUSION = re.compile(
+    r"\b(?:no\s+(?:muestres|mostrar|incluir|listar|enumerar)|sin\s+mostrar|excluye)\b[^,;:.!?¿¡\r\n]*",
+    re.IGNORECASE,
+)
+
+
+def _requests_sales_history_ranking(question: str, question_tokens: set[str]) -> bool:
+    affirmative_question, exclusions = _SALES_RANKING_EXCLUSION.subn(" ", str(question or ""))
+    ranking_tokens = _tokenize_for_match(affirmative_question) if exclusions else question_tokens
+    return {"MAYOR", "FACTURACION", "VENTAS", "HISTORICAS"} <= ranking_tokens and bool(
+        ranking_tokens & _SALES_RANKING_PRODUCT_TERMS
+    )
 
 
 def _source_object_ref(item: dict[str, Any]) -> dict[str, str]:
@@ -248,12 +262,10 @@ class SelectAIScopedProfileMixin:
         if exact_matches:
             return exact_matches[:limit]
 
-        product_terms = {"PRODUCTO", "PRODUCTOS"}
         if (
-            {"MAYOR", "FACTURACION", "VENTAS", "HISTORICAS"} <= question_tokens
-            and question_tokens & product_terms
+            _requests_sales_history_ranking(question, question_tokens)
             and not question_tokens & TRANSACTION_INTENT_TOKENS
-            and not preferred_source_object_names(question, question_tokens - product_terms)
+            and not preferred_source_object_names(question, question_tokens - _SALES_RANKING_PRODUCT_TERMS)
         ):
             sales_objects = [
                 _source_object_ref(item)
