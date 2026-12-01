@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
+import unicodedata
+from enum import Enum, auto
 from typing import Any
 
 from apps.backend.app.core.select_ai_constants import APP_SCHEMA, SCOPED_PROFILE_LIMIT
@@ -33,6 +36,102 @@ from apps.backend.app.select_ai.value_serialization import _read_lob
 ACCOUNT_COLUMNS = {"ACCOUNT", "ACCOUNT_NO", "AC_NO", "CUST_AC_NO", "TXN_ACC", "RELATED_ACCOUNT"}
 AMOUNT_COLUMNS = {"AMOUNT", "LCY_AMOUNT", "FCY_AMOUNT", "TXN_AMOUNT", "TRANS_AMOUNT", "ACC_CCY_AMT", "INSTRUMENT_AMT"}
 DATE_COLUMNS = {"TRN_DT", "VALUE_DATE", "TXN_INIT_DATE", "TRANS_DATE", "BKG_DATE", "BOOK_DATE"}
+_SALES_RANKING_PRODUCT_TERMS = {"PRODUCTO", "PRODUCTOS"}
+_SALES_RANKING_EXCLUSION_START = re.compile(
+    r"\b(?:no\s+(?:muestres|mostrar|incluir|listar|enumerar)|sin\s+mostrar|excluye)\b",
+    re.IGNORECASE,
+)
+_SALES_HARD_BOUNDARY = r"[;:.!?¿¡\r\n]|\bpero\b"
+_SALES_CLAUSE_BOUNDARY = re.compile(
+    r",[^\S\r\n]*por[^\S\r\n]+favor[^\S\r\n]*(?P<courtesy_end>[,;])|,|" + _SALES_HARD_BOUNDARY,
+    re.IGNORECASE,
+)
+_SALES_PREFIX_END = re.compile(_SALES_HARD_BOUNDARY, re.IGNORECASE)
+_SALES_PREFIX_WORDS = re.compile(
+    r"""
+    (?P<adjunct_determiner>
+        \b(?:a|con|de|en|para|por|sobre)[^\S\r\n]+(?:est[ea]s?|estos|es[ea]s?|esos)\b
+    )(?=[^\S\r\n]+\w)
+    | \w+
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
+_SALES_COORDINATED_NEGATION_WORDS = {"ni", "tampoco"}
+_SALES_OBJECT_WORDS = {
+    "el", "la", "los", "las", "un", "una", "unos", "unas",
+    "este", "esta", "estos", "estas", "ese", "esa", "esos", "esas",
+    "datos", "producto", "productos", "venta", "ventas",
+}
+_SALES_REQUEST_MODALS = {"quiero", "necesito", "puedes", "puede", "podrías", "podría"}
+_SALES_REQUEST_VERB = re.compile(
+    r"""
+    muestr(?:a|es?) | muéstra(?:me|nos)
+    | (?:mostr|list|enumer|present|indic)(?:a|es?|ar(?:me|nos|a[sn]?|se[sn]?|ía[sn]?)?)
+    | inclu(?:ye|ya|ir) | dime | dinos | dame | danos
+    """,
+    re.VERBOSE,
+)
+
+
+class _SalesClausePrefix(Enum):
+    REQUEST = auto()
+    COORDINATED_NEGATION = auto()
+    OTHER = auto()
+
+
+def _sales_clause_prefix(question: str, start: int) -> tuple[_SalesClausePrefix, int]:
+    # Commas can set off modifiers before the operator. Stop at the object
+    # so a verb in its relative clause cannot start a new request.
+    boundary = _SALES_PREFIX_END.search(question, start)
+    end = boundary.start() if boundary else len(question)
+    has_modal = False
+    for match in _SALES_PREFIX_WORDS.finditer(question, start, end):
+        if match.group("adjunct_determiner"):
+            # A demonstrative governed by a preposition can introduce an adjunct.
+            continue
+        word = match.group().lower()
+        if word in _SALES_COORDINATED_NEGATION_WORDS:
+            return _SalesClausePrefix.COORDINATED_NEGATION, match.end()
+        if word in {"no", "sin"}:
+            return _SalesClausePrefix.OTHER, start
+        if word in _SALES_OBJECT_WORDS:
+            break
+        if _SALES_REQUEST_VERB.fullmatch(word):
+            return _SalesClausePrefix.REQUEST, match.end()
+        has_modal = has_modal or word in _SALES_REQUEST_MODALS
+    return (_SalesClausePrefix.REQUEST if has_modal else _SalesClausePrefix.OTHER), start
+
+
+def _sales_exclusion_end(question: str, start: int) -> int:
+    position = start
+    while boundary := _SALES_CLAUSE_BOUNDARY.search(question, position):
+        position = boundary.end()
+        courtesy_end = boundary.group("courtesy_end")
+        if (courtesy_end or boundary.group()) in {",", ";"}:
+            prefix, operator_end = _sales_clause_prefix(question, position)
+            if prefix is _SalesClausePrefix.COORDINATED_NEGATION:
+                position = operator_end
+                continue
+            # A courtesy aside with commas can interrupt the excluded object.
+            if courtesy_end == "," and prefix is not _SalesClausePrefix.REQUEST:
+                continue
+        return boundary.start()
+    return len(question)
+
+
+def _requests_sales_history_ranking(question: str, question_tokens: set[str]) -> bool:
+    normalized_question = unicodedata.normalize("NFC", str(question or ""))
+    parts = []
+    cursor = 0
+    while exclusion := _SALES_RANKING_EXCLUSION_START.search(normalized_question, cursor):
+        parts.append(normalized_question[cursor:exclusion.start()])
+        cursor = _sales_exclusion_end(normalized_question, exclusion.end())
+    if parts:
+        parts.append(normalized_question[cursor:])
+        question_tokens = _tokenize_for_match(" ".join(parts))
+    return {"MAYOR", "FACTURACION", "VENTAS", "HISTORICAS"} <= question_tokens and bool(
+        question_tokens & _SALES_RANKING_PRODUCT_TERMS
+    )
 
 
 def _source_object_ref(item: dict[str, Any]) -> dict[str, str]:
@@ -248,10 +347,24 @@ class SelectAIScopedProfileMixin:
         if exact_matches:
             return exact_matches[:limit]
 
+        if (
+            _requests_sales_history_ranking(question, question_tokens)
+            and not question_tokens & TRANSACTION_INTENT_TOKENS
+            and not preferred_source_object_names(question, question_tokens - _SALES_RANKING_PRODUCT_TERMS)
+        ):
+            sales_objects = [
+                _source_object_ref(item)
+                for item in objects
+                if item["owner"] == "SH_DEMO" and item["name"] == "SALES"
+            ]
+            if sales_objects:
+                return sales_objects[:limit]
+
         preferred_names = preferred_source_object_names(question, question_tokens)
-        preferred_objects = _objects_named(objects, *preferred_names) if preferred_names else []
-        if preferred_objects:
-            return preferred_objects[:limit]
+        if preferred_names:
+            preferred_objects = _objects_named(objects, *preferred_names)
+            if preferred_objects:
+                return preferred_objects[:limit]
 
         candidate_objects = objects
         scoped_limit = limit
