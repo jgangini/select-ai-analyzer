@@ -36,8 +36,14 @@ AMOUNT_COLUMNS = {"AMOUNT", "LCY_AMOUNT", "FCY_AMOUNT", "TXN_AMOUNT", "TRANS_AMO
 DATE_COLUMNS = {"TRN_DT", "VALUE_DATE", "TXN_INIT_DATE", "TRANS_DATE", "BKG_DATE", "BOOK_DATE"}
 _SALES_RANKING_PRODUCT_TERMS = {"PRODUCTO", "PRODUCTOS"}
 _SALES_RANKING_EXCLUSION = re.compile(
-    r"\b(?:no\s+(?:muestres|mostrar|incluir|listar|enumerar)|sin\s+mostrar|excluye)\b[^,;:.!?¿¡\r\n]*",
-    re.IGNORECASE,
+    r"""
+    \b(?:no\s+(?:muestres|mostrar|incluir|listar|enumerar)|sin\s+mostrar|excluye)\b
+    (?:
+        ,[^\S\r\n]*por[^\S\r\n]+favor[^\S\r\n]*,  # Keep a courtesy aside within the exclusion.
+        | (?!\bpero\b)[^,;:.!?¿¡\r\n]             # Stop at a new clause.
+    )*
+    """,
+    re.IGNORECASE | re.VERBOSE,
 )
 
 

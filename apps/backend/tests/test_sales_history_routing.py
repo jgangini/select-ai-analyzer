@@ -96,6 +96,38 @@ LARGE_CATALOG_CONTROLS = [
     pytest.param(f"{EXCLUDED} ¿Qué depósito vence primero?", DEPOSITS, id="exclusion-con-vencimiento"),
     pytest.param(f"{EXCLUDED} ¿Qué productos hay en SH_DEMO.PRODUCTS?", PRODUCTS, id="exclusion-con-products-explicita"),
 ]
+COMPOUND_QUESTIONS = [
+    pytest.param(
+        f"No muestres, por favor, los {RANKING}. ¿Qué productos hay?",
+        TRANSACTIONS,
+        id="exclusion-con-inciso-entre-comas",
+    ),
+    pytest.param(
+        f"No muestres (por favor) los {RANKING}. ¿Qué productos hay?",
+        TRANSACTIONS,
+        id="exclusion-con-inciso-entre-parentesis",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios pero muestra los tres {RANKING}.",
+        SALES,
+        id="ranking-con-pero",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, pero muestra los tres {RANKING}.",
+        SALES,
+        id="ranking-con-coma-y-pero",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios pero muestra los tres {RANKING} en SH_DEMO.SALES.",
+        SALES,
+        id="ranking-con-pero-y-sales-explicita",
+    ),
+    pytest.param(
+        f"No muestres, por favor, los {RANKING}. ¿Qué productos hay en SH_DEMO.SALES?",
+        SALES,
+        id="inciso-con-sales-explicita",
+    ),
+]
 
 
 @pytest.mark.parametrize("size", [2, 67])
@@ -121,3 +153,14 @@ def test_sales_ranking_preserves_other_demo_tables(question: str, expected: dict
     service = CatalogService(synthetic_catalog(67))
 
     assert service.resolve_scoped_objects(question) == [expected]
+
+
+@pytest.mark.parametrize("size", [2, 67])
+@pytest.mark.parametrize("form", ["NFC", "NFD"])
+@pytest.mark.parametrize(("question", "expected"), COMPOUND_QUESTIONS)
+def test_sales_ranking_preserves_compound_question_routing(
+    size: int, form: str, question: str, expected: dict[str, str]
+) -> None:
+    service = CatalogService(synthetic_catalog(size))
+
+    assert service.resolve_scoped_objects(question_form(question, form)) == [expected]
