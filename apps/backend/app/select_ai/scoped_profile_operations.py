@@ -44,6 +44,7 @@ _SALES_RANKING_EXCLUSION = re.compile(
         # A courtesy aside can introduce a new request after its closing comma.
         (?![^\S\r\n]*(?:y[^\S\r\n]+)?
             (?:(?:ahora|luego|después|entonces)[^\S\r\n]+)?
+            (?:sí[^\S\r\n]+)?
             (?:(?:me|nos)[^\S\r\n]+)?
             (?:muestra|muéstra(?:me|nos)|mostrar|muestre|lista|listar|liste|
                enumera|enumerar|enumere|incluye|incluir|incluya|dime|dinos|dame|danos|
