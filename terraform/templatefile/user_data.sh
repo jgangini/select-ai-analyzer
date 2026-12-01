@@ -46,30 +46,26 @@ for service in ssh http https; do
   fi
 done
 for source in "$EXECUTOR_SSH_CIDR" "$VIEWER_SSH_CIDR"; do
-  if [ -n "$source" ]; then
-    firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address=$source service name=ssh accept"
-  fi
+  firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address=$source service name=ssh accept"
 done
 firewall-cmd --reload
 
-if [ -n "$VIEWER_SSH_PUBLIC_KEY" ]; then
-  useradd --create-home --shell /bin/bash analyzer-view
-  install -d -m 0700 -o analyzer-view -g analyzer-view /home/analyzer-view/.ssh
-  printf 'from="%s",restrict,port-forwarding %s\n' "$VIEWER_SSH_CIDR" "$VIEWER_SSH_PUBLIC_KEY" >/home/analyzer-view/.ssh/authorized_keys
-  chown analyzer-view:analyzer-view /home/analyzer-view/.ssh/authorized_keys
-  chmod 0600 /home/analyzer-view/.ssh/authorized_keys
-  restorecon -RF /home/analyzer-view/.ssh
-  # Place the Match block last so it cannot affect global configuration.
-  cat >>/etc/ssh/sshd_config <<'SSHD'
+useradd --create-home --shell /bin/bash analyzer-view
+install -d -m 0700 -o analyzer-view -g analyzer-view /home/analyzer-view/.ssh
+printf 'from="%s",restrict,port-forwarding %s\n' "$VIEWER_SSH_CIDR" "$VIEWER_SSH_PUBLIC_KEY" >/home/analyzer-view/.ssh/authorized_keys
+chown analyzer-view:analyzer-view /home/analyzer-view/.ssh/authorized_keys
+chmod 0600 /home/analyzer-view/.ssh/authorized_keys
+restorecon -RF /home/analyzer-view/.ssh
+# Place the Match block last so it cannot affect global configuration.
+cat >>/etc/ssh/sshd_config <<'SSHD'
 Match User analyzer-view
     AuthenticationMethods publickey
     AllowTcpForwarding local
     PermitOpen 127.0.0.1:8080
     ForceCommand /bin/false
 SSHD
-  sshd -t
-  systemctl reload sshd
-fi
+sshd -t
+systemctl reload sshd
 
 mkdir -p "$(dirname "$SOURCE_DIR")"
 git init --quiet "$SOURCE_DIR"

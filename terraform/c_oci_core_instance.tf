@@ -27,11 +27,6 @@ resource "oci_core_instance" "linux_instance" {
   display_name        = local.instance_display_name
 
   lifecycle {
-    precondition {
-      condition     = (var.viewer_ssh_cidr == "") == (var.viewer_ssh_public_key == "")
-      error_message = "Configure both the viewer SSH CIDR and public key, or leave both empty."
-    }
-
     ignore_changes = [
       source_details[0].source_id,
     ]

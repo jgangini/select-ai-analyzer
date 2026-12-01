@@ -91,11 +91,33 @@ class DeployStudioContractTests(unittest.TestCase):
         self.assertIn("if selected_demos:", bootstrap)
         self.assertIn("if demo_check.returncode:", bootstrap)
 
+    def test_viewer_fields_are_required_in_both_database_modes(self) -> None:
+        form = self.contract["form"]
+        fields = {field["name"]: field for field in form["fields"]}
+        vm_group = next(group for group in form["groups"] if group["id"] == "application_vm")
+        order = [item["name"] for item in vm_group["items"]]
+        cidr_index = order.index("viewer_ssh_cidr")
+        self.assertEqual(order[cidr_index:cidr_index + 2], ["viewer_ssh_cidr", "viewer_ssh_public_key"])
+        for name, label in [
+            ("viewer_ssh_cidr", "Viewer SSH IPv4 CIDR"),
+            ("viewer_ssh_public_key", "Viewer Ed25519 public key (without comment)"),
+        ]:
+            with self.subTest(field=name):
+                field = fields[name]
+                self.assertEqual(field["label"], label)
+                self.assertTrue(field["required"])
+                self.assertNotIn("default", field)
+                self.assertNotIn("visible_when", field)
+
     def test_email_links_the_vm_without_sending_database_passwords(self) -> None:
         email = self.contract["email"]
         self.assertEqual([service["title"] for service in email["services"]], ["Autonomous Database", "Application VM"])
         rows = [field for service in email["services"] for field in service["fields"]]
         self.assertEqual({field["input"] for field in rows if "input" in field}, {"application_username"})
+        self.assertEqual(
+            {field["output"] for field in email["services"][1]["fields"] if "output" in field},
+            {"ssh_host", "ssh_user", "application_url"},
+        )
         self.assertIn({"label": "Local tunnel URL", "output": "application_url"}, rows)
         self.assertFalse(email.get("attachments"))
 

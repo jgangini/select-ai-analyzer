@@ -47,6 +47,80 @@ print("200", end="")
 """
 
 
+class ViewerStartupTests(unittest.TestCase):
+    def test_viewer_is_configured_before_readiness(self):
+        self.check_viewer_startup(fail_sshd=False)
+
+    def test_invalid_sshd_configuration_prevents_readiness(self):
+        self.check_viewer_startup(fail_sshd=True)
+
+    def check_viewer_startup(self, *, fail_sshd):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cidr = "198.51.100.10/32"
+            key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4ObRwE0Fz+Iojxt+RCQkXGwJcWK6l5Qb3eRTDI+qJK"
+            revision = "0" * 40
+            for folder in ("etc/ssh", "etc/systemd/system", "home/opc", "dev"):
+                (root / folder).mkdir(parents=True)
+            console = root / "dev/ttyS0"
+            stub = root / "probe"
+            stub.write_text("""#!/bin/bash
+set -eu
+name=${0##*/}
+printf '%s %s\n' "$name" "$*" >>"$PROBE_ROOT/commands"
+case "$name" in
+  install) shift 7; mkdir -p -- "$@" ;;
+  git) if [[ "${*: -2}" == "rev-parse HEAD" ]]; then printf '%040d\n' 0; fi ;;
+  sshd)
+    if [[ "$1" == -T ]]; then
+      printf 'hostkey %s/probe\n' "$PROBE_ROOT"
+    else
+      exit "${FAIL_SSHD:-0}"
+    fi ;;
+  ssh-keygen) printf '%s\n' "$SYNTHETIC_KEY" ;;
+esac
+""")
+            stub.chmod(0o700)
+            (root / "opt/cloudtechnext/select-ai-analyzer/scripts").mkdir(parents=True)
+            (root / "opt/cloudtechnext/select-ai-analyzer/scripts/build_deploy_image.sh").touch()
+            for name in ("dnf", "systemctl", "usermod", "firewall-cmd", "useradd", "install",
+                         "chown", "restorecon", "sshd", "git", "docker", "curl", "ssh-keygen"):
+                (root / name).symlink_to(stub)
+
+            script = (ROOT / "terraform/templatefile/user_data.sh").read_text()
+            for name, value in {
+                "source_repo_url": "https://example.invalid/select-ai-analyzer.git",
+                "viewer_ssh_cidr": cidr,
+                "viewer_ssh_public_key": key,
+                "executor_ssh_cidr": "192.0.2.10/32",
+                "source_commit_sha": revision,
+            }.items():
+                script = script.replace("${" + name + "}", value)
+            for path in ("/home/", "/etc/", "/opt/", "/dev/ttyS0", "/var/local"):
+                script = script.replace(path, f"{root}{path}")
+            env = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                   "PROBE_ROOT": str(root), "SYNTHETIC_KEY": key}
+            env["FAIL_SSHD"] = str(int(fail_sshd))
+            result = subprocess.run(["bash"], input=script, text=True, capture_output=True, cwd=root, env=env, timeout=10)
+            self.assertEqual(result.returncode, int(fail_sshd), result.stderr)
+            self.assertEqual(console.exists(), not fail_sshd)
+            self.assertEqual((root / "var/local/userdata.done").exists(), not fail_sshd)
+            authorized_keys = root / "home/analyzer-view/.ssh/authorized_keys"
+            self.assertEqual(authorized_keys.read_text(), f'from="{cidr}",restrict,port-forwarding {key}\n')
+            self.assertEqual(authorized_keys.stat().st_mode & 0o777, 0o600)
+            config = (root / "etc/ssh/sshd_config").read_text()
+            self.assertIn("Match User analyzer-view", config)
+            self.assertIn("AllowTcpForwarding local", config)
+            self.assertIn("PermitOpen 127.0.0.1:8080", config)
+            log = (root / "commands").read_text()
+            self.assertIn("useradd --create-home --shell /bin/bash analyzer-view", log)
+            for source in (cidr, "192.0.2.10/32"):
+                self.assertIn(f"source address={source} service name=ssh accept", log)
+            self.assertEqual("systemctl reload sshd" in log, not fail_sshd)
+            if not fail_sshd:
+                self.assertIn("CTN_ANALYZER_HOST_KEY", console.read_text())
+
+
 class ManagedBootstrapTests(unittest.TestCase):
     def test_installation_checks_login_and_only_sales_history(self):
         self.check_bootstrap(fail_login=False)

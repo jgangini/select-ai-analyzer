@@ -25,10 +25,10 @@ resource "oci_core_security_list" "vcn_security_list" {
   display_name   = "allow-select-ai-analyzer"
 
   dynamic "ingress_security_rules" {
-    for_each = merge(
-      { executor = var.executor_ssh_cidr },
-      var.viewer_ssh_cidr == "" ? {} : { viewer = var.viewer_ssh_cidr },
-    )
+    for_each = {
+      executor = var.executor_ssh_cidr
+      viewer   = var.viewer_ssh_cidr
+    }
     content {
       protocol  = "6"
       source    = ingress_security_rules.value

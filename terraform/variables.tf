@@ -233,24 +233,24 @@ variable "executor_ssh_cidr" {
 }
 
 variable "viewer_ssh_cidr" {
-  description = "Optional canonical IPv4 CIDR (/24 to /32) of the application viewer."
+  description = "Required canonical IPv4 CIDR (/24 to /32) of the application viewer."
   type        = string
-  default     = ""
+  nullable    = false
 
   validation {
-    condition     = var.viewer_ssh_cidr == "" || (can(regex("^[0-9.]+/(2[4-9]|3[0-2])$", var.viewer_ssh_cidr)) && try("${cidrhost(var.viewer_ssh_cidr, 0)}/${split("/", var.viewer_ssh_cidr)[1]}" == var.viewer_ssh_cidr, false))
-    error_message = "viewer_ssh_cidr must be empty or a canonical IPv4 network from /24 to /32."
+    condition     = can(regex("^[0-9.]+/(2[4-9]|3[0-2])$", var.viewer_ssh_cidr)) && try("${cidrhost(var.viewer_ssh_cidr, 0)}/${split("/", var.viewer_ssh_cidr)[1]}" == var.viewer_ssh_cidr, false)
+    error_message = "viewer_ssh_cidr must be an explicit canonical IPv4 network from /24 to /32."
   }
 }
 
 variable "viewer_ssh_public_key" {
-  description = "Optional dedicated OpenSSH Ed25519 public key without a comment."
+  description = "Required dedicated OpenSSH Ed25519 public key without a comment."
   type        = string
-  default     = ""
+  nullable    = false
 
   validation {
-    condition     = var.viewer_ssh_public_key == "" || can(regex("^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$", var.viewer_ssh_public_key))
-    error_message = "viewer_ssh_public_key must be empty or an OpenSSH Ed25519 public key without a comment."
+    condition     = can(regex("^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$", var.viewer_ssh_public_key))
+    error_message = "viewer_ssh_public_key must be an OpenSSH Ed25519 public key without a comment."
   }
 }
 

@@ -297,7 +297,7 @@
         "name": "viewer_ssh_cidr",
         "label": "Viewer SSH IPv4 CIDR",
         "type": "text",
-        "required": false,
+        "required": true,
         "pattern": "[0-9.]+/(2[4-9]|3[0-2])",
         "group": "application_vm"
       },
@@ -305,7 +305,7 @@
         "name": "viewer_ssh_public_key",
         "label": "Viewer Ed25519 public key (without comment)",
         "type": "text",
-        "required": false,
+        "required": true,
         "pattern": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}",
         "group": "application_vm"
       }
