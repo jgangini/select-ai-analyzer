@@ -272,6 +272,22 @@ CLAUSE_BOUNDARY_QUESTIONS = [
     pytest.param("y tampoco listar", TRANSACTIONS, id="negacion-con-tampoco"),
     pytest.param("y entonces tampoco me mostrarías", TRANSACTIONS, id="negacion-con-adverbio"),
     pytest.param("y entonces sí que me lo mostrarías", SALES, id="peticion-con-adverbio"),
+    pytest.param(
+        "y, aun así, tampoco me presentarías", TRANSACTIONS, id="negacion-con-inciso-adverbial"
+    ),
+    pytest.param(
+        "y, aun así, sí que me presentarías", SALES, id="peticion-con-inciso-adverbial"
+    ),
+    pytest.param(
+        "y entonces, en cualquier caso, tampoco pediría que nos indicaras",
+        TRANSACTIONS,
+        id="negacion-con-inciso-de-varias-palabras",
+    ),
+    pytest.param(
+        "y entonces, en cualquier caso, preferiría que nos indicaras",
+        SALES,
+        id="peticion-con-inciso-de-varias-palabras",
+    ),
 ]
 
 

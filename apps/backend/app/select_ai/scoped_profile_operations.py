@@ -45,6 +45,7 @@ _SALES_CLAUSE_BOUNDARY = re.compile(
     r",[^\S\r\n]*por[^\S\r\n]+favor[^\S\r\n]*(?P<courtesy_end>[,;])|[,;:.!?¿¡\r\n]|\bpero\b",
     re.IGNORECASE,
 )
+_SALES_COORDINATION_START = re.compile(r"[^\S\r\n]*(?:y|e)\b", re.IGNORECASE)
 _SALES_REQUEST_WORDS = re.compile(r"\w+")
 _SALES_COORDINATED_NEGATION_WORDS = {"ni", "tampoco"}
 _SALES_OBJECT_WORDS = {
@@ -89,13 +90,39 @@ def _sales_clause_prefix(question: str, start: int) -> _SalesClausePrefix:
     return _SalesClausePrefix.REQUEST if has_modal else _SalesClausePrefix.OTHER
 
 
+def _sales_negation_after_aside(question: str, start: int) -> int | None:
+    if not _SALES_COORDINATION_START.match(question, start):
+        return None
+    opening = _SALES_CLAUSE_BOUNDARY.search(question, start)
+    if not opening or (opening.group("courtesy_end") or opening.group()) != ",":
+        return None
+    if opening.group("courtesy_end"):
+        end = opening.end()
+    else:
+        closing = _SALES_CLAUSE_BOUNDARY.search(question, opening.end())
+        if not closing or closing.group() != ",":
+            return None
+        if _sales_clause_prefix(question, opening.end()) is not _SalesClausePrefix.OTHER:
+            return None
+        end = closing.end()
+    return end if _sales_clause_prefix(question, end) is _SalesClausePrefix.COORDINATED_NEGATION else None
+
+
 def _sales_exclusion_end(question: str, start: int) -> int:
-    for boundary in _SALES_CLAUSE_BOUNDARY.finditer(question, start):
+    position = start
+    while boundary := _SALES_CLAUSE_BOUNDARY.search(question, position):
+        position = boundary.end()
         courtesy_end = boundary.group("courtesy_end")
         if (courtesy_end or boundary.group()) in {",", ";"}:
-            prefix = _sales_clause_prefix(question, boundary.end())
+            prefix = _sales_clause_prefix(question, position)
             if prefix is _SalesClausePrefix.COORDINATED_NEGATION:
                 continue
+            if prefix is _SalesClausePrefix.OTHER:
+                after_aside = _sales_negation_after_aside(question, position)
+                if after_aside is not None:
+                    # Advance past both commas before looking for the next clause.
+                    position = after_aside
+                    continue
             # A courtesy aside with commas can interrupt the excluded object.
             if courtesy_end == "," and prefix is not _SalesClausePrefix.REQUEST:
                 continue
