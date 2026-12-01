@@ -30,11 +30,11 @@ class DeployStudioContractTests(unittest.TestCase):
         self.assertTrue(all(field.get("secret") is True for field in password_fields))
         self.assertEqual(
             self.contract["form"]["email_access_fields"],
-            ["application_username", "autonomous_database_developer_password"],
+            ["application_username"],
         )
         schema_field = next(field for field in self.contract["form"]["fields"] if field["name"] == "select_ai_grant_schemas")
         self.assertTrue(schema_field["multiple"])
-        self.assertEqual(schema_field["default"], "SH_DEMO,FLEXCUBE_DEMO")
+        self.assertEqual(schema_field["default"], "SH_DEMO")
         self.assertEqual(schema_field["group"], "application_vm")
         self.assertEqual(schema_field["span"], 1)
         field_names = [field["name"] for field in self.contract["form"]["fields"]]
@@ -95,14 +95,41 @@ class DeployStudioContractTests(unittest.TestCase):
         email = self.contract["email"]
         self.assertEqual([service["title"] for service in email["services"]], ["Autonomous Database", "Application VM"])
         rows = [field for service in email["services"] for field in service["fields"]]
-        self.assertEqual({field["input"] for field in rows if "input" in field}, {"application_username", "autonomous_database_developer_password"})
-        self.assertIn({"label": "Access URL", "output": "application_url", "link": True}, rows)
-        self.assertNotIn("connection-summary.txt", email["attachments"])
+        self.assertEqual({field["input"] for field in rows if "input" in field}, {"application_username"})
+        self.assertIn({"label": "Local tunnel URL", "output": "application_url"}, rows)
+        self.assertFalse(email.get("attachments"))
+
+    def test_vm_uses_only_a_loopback_tunnel_and_component_ingress(self):
+        network = (ROOT / "terraform/b_oci_core_vcn.tf").read_text()
+        instance = (ROOT / "terraform/c_oci_core_instance.tf").read_text()
+        startup = (ROOT / "terraform/templatefile/user_data.sh").read_text()
+        self.assertIn("-p 127.0.0.1:8080:80", startup)
+        self.assertNotIn("--add-service=http", startup)
+        self.assertIn("var.executor_ssh_cidr", network)
+        self.assertIn("var.viewer_ssh_cidr", network)
+        self.assertIn("AllowTcpForwarding local", startup)
+        self.assertIn("PermitOpen 127.0.0.1:8080", startup)
+        self.assertNotIn('provisioner "remote-exec"', instance)
+        self.assertIn("ssh_host", self.contract["outputs"])
+
+    def test_source_build_is_immutable(self):
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        bases = [line.split()[1] for line in dockerfile.splitlines() if line.startswith("FROM ")]
+        self.assertEqual(len(bases), 3)
+        for image in bases:
+            self.assertRegex(image, r"^public[.]ecr[.]aws/.+@sha256:[a-f0-9]{64}$")
+        startup = (ROOT / "terraform/templatefile/user_data.sh").read_text()
+        self.assertIn("--platform linux/amd64", startup)
+        build = (ROOT / "scripts/build_deploy_image.sh").read_text()
+        self.assertIn("build_deploy_image.sh", startup)
+        self.assertIn("org.opencontainers.image.revision", build)
+        self.assertNotIn("git clone", startup)
+        self.assertNotIn("sed -i", startup)
 
     def test_declares_all_deploy_studio_artifacts(self) -> None:
         self.assertEqual(
             set(self.contract["artifacts"]),
-            {"adb_wallet.zip", "ssh-private-key.pem"},
+            set(),
         )
 
 

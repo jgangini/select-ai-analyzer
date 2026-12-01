@@ -131,30 +131,43 @@ variable "source_repo_url" {
   description = "Published Select AI Analyzer Git repository."
   type        = string
   default     = "https://github.com/jgangini/select-ai-analyzer.git"
+
+  validation {
+    condition     = contains(["https://github.com/jgangini/select-ai-analyzer.git", "https://github.com/jgangini/select-ai-analyzer"], var.source_repo_url)
+    error_message = "The build source must be the official Select AI Analyzer Git repository."
+  }
 }
 
 variable "source_ref" {
-  description = "Git ref to deploy from the published repository."
+  description = "Release label supplied by the executor for compatibility. The build uses source_commit_sha."
   type        = string
   default     = "main"
 }
 
 variable "source_commit_sha" {
-  description = "Immutable source commit supplied by Deploy Studio. Empty uses source_ref for standalone Terraform."
+  description = "Immutable source commit supplied by Deploy Studio."
   type        = string
-  default     = ""
 
   validation {
-    condition     = var.source_commit_sha == "" || can(regex("^[0-9a-f]{40}$", var.source_commit_sha))
-    error_message = "source_commit_sha must be empty or a 40-character lowercase Git commit SHA."
+    condition     = can(regex("^[0-9a-f]{40}$", var.source_commit_sha))
+    error_message = "source_commit_sha must be a 40-character lowercase Git commit SHA."
   }
 }
 
 variable "_oci_bucket_name" {
   description = "Object Storage bucket defaults for Select AI Analyzer."
 
+  type = object({
+    access_type = string
+  })
+
   default = {
     access_type = "NoPublicAccess"
+  }
+
+  validation {
+    condition     = var._oci_bucket_name.access_type == "NoPublicAccess"
+    error_message = "The Object Storage bucket containing the deployment wallet must be private."
   }
 }
 
@@ -209,12 +222,43 @@ variable "autonomous_database_wallet_password" {
   }
 }
 
+variable "executor_ssh_cidr" {
+  description = "Canonical IPv4 CIDR (/24 to /32) of the Deploy Studio SFTP executor."
+  type        = string
+
+  validation {
+    condition     = can(regex("^[0-9.]+/(2[4-9]|3[0-2])$", var.executor_ssh_cidr)) && try("${cidrhost(var.executor_ssh_cidr, 0)}/${split("/", var.executor_ssh_cidr)[1]}" == var.executor_ssh_cidr, false)
+    error_message = "executor_ssh_cidr must be an explicit canonical IPv4 network from /24 to /32."
+  }
+}
+
+variable "viewer_ssh_cidr" {
+  description = "Optional canonical IPv4 CIDR (/24 to /32) of the application viewer."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.viewer_ssh_cidr == "" || (can(regex("^[0-9.]+/(2[4-9]|3[0-2])$", var.viewer_ssh_cidr)) && try("${cidrhost(var.viewer_ssh_cidr, 0)}/${split("/", var.viewer_ssh_cidr)[1]}" == var.viewer_ssh_cidr, false))
+    error_message = "viewer_ssh_cidr must be empty or a canonical IPv4 network from /24 to /32."
+  }
+}
+
+variable "viewer_ssh_public_key" {
+  description = "Optional dedicated OpenSSH Ed25519 public key without a comment."
+  type        = string
+  default     = ""
+
+  validation {
+    condition     = var.viewer_ssh_public_key == "" || can(regex("^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}$", var.viewer_ssh_public_key))
+    error_message = "viewer_ssh_public_key must be empty or an OpenSSH Ed25519 public key without a comment."
+  }
+}
+
 variable "_oci_vcn" {
   description = "VCN defaults for the Select AI Analyzer Docker host."
 
   default = {
-    cidr_block        = "10.10.0.0/24"
-    ingress_tcp_ports = [22, 80]
+    cidr_block = "10.10.0.0/24"
   }
 }
 

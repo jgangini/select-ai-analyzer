@@ -1,11 +1,16 @@
 output "application_url" {
-  description = "Select AI Analyzer public URL."
-  value       = "http://${oci_core_instance.linux_instance.public_ip}"
+  description = "Local URL after establishing the authenticated SSH tunnel."
+  value       = "http://127.0.0.1:8080"
 }
 
 output "ssh_user" {
-  description = "SSH user for the compute instance."
-  value       = "opc"
+  description = "Restricted SSH user for the viewer tunnel."
+  value       = "analyzer-view"
+}
+
+output "ssh_host" {
+  description = "Public IPv4 address for the restricted SSH routes."
+  value       = oci_core_instance.linux_instance.public_ip
 }
 
 output "adb_db_name" {

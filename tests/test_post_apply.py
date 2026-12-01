@@ -1,12 +1,18 @@
 import base64
 import hashlib
 import json
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
 from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
+
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 
 from deploy.hooks import post_apply
 
@@ -84,7 +90,7 @@ class PostApplyTests(unittest.TestCase):
         context = {
             "deployment_id": "dep_fixture",
             "compartment": {"id": "ocid1.compartment.oc1..fixture"},
-            "terraform_outputs": {"instance_id": instance_id, "application_url": "http://192.0.2.10"},
+            "terraform_outputs": {"instance_id": instance_id, "ssh_host": "192.0.2.10"},
         }
         stack = SimpleNamespace(id="stack-fixture", freeform_tags={
             "project": "cloudtechnext-launchpad", "catalog_item": "select-ai-analyzer", "deployment": "dep_fixture",
@@ -102,7 +108,7 @@ class PostApplyTests(unittest.TestCase):
                 post_apply.deployment_vm(client, context), (instance_id, "192.0.2.10", "test key", "test public key")
             )
             client.get_stack_tf_state.assert_called_once_with("stack-fixture")
-            context["terraform_outputs"]["application_url"] = "http://192.0.2.11"
+            context["terraform_outputs"]["ssh_host"] = "192.0.2.11"
             with self.assertRaisesRegex(post_apply.BootstrapError, "does not match"):
                 post_apply.deployment_vm(client, context)
 
@@ -115,15 +121,103 @@ class PostApplyTests(unittest.TestCase):
                        "application_username": "fixture", "select_ai_model": "model-fixture"},
         }
         passwords = dict.fromkeys(post_apply.SECRET_FIELDS.values(), "synthetic-password")
+        identity = {"user": "runtime"}
+        created = json.loads(post_apply.bootstrap_payload(context, passwords, identity, "runtime-key", b"synthetic"))
+        self.assertEqual(created["oci_identity"], identity)
+        self.assertEqual(created["key"], "runtime-key")
+        self.assertNotIn("config", created)
+        self.assertEqual(created["inputs"]["DEMO_SCHEMAS"], "SH_DEMO")
+        self.assertEqual(created["inputs"]["GENERATIVE_MODEL"], "model-fixture")
+        self.assertEqual(base64.b64decode(created["wallet_b64"]), b"synthetic")
+        context["inputs"]["autonomous_database_mode"] = "existing"
+        del context["inputs"]["select_ai_grant_schemas"]
+        reused = json.loads(post_apply.bootstrap_payload(context, passwords, identity, "runtime-key", b"synthetic"))
+        self.assertEqual(reused["inputs"]["DEMO_SCHEMAS"], "")
+
+    def test_separate_runtime_signer_key_must_match_and_stay_private(self):
         with tempfile.TemporaryDirectory() as directory:
-            files = [Path(directory) / name for name in ("config", "key.pem", "wallet.zip")]
-            for path in files:
-                path.write_bytes(b"synthetic")
-            created = json.loads(post_apply.bootstrap_payload(context, passwords, *files))
-            self.assertEqual(created["inputs"]["DEMO_SCHEMAS"], "SH_DEMO")
-            self.assertEqual(created["inputs"]["GENERATIVE_MODEL"], "model-fixture")
-            self.assertEqual(base64.b64decode(created["wallet_b64"]), b"synthetic")
-            context["inputs"]["autonomous_database_mode"] = "existing"
-            del context["inputs"]["select_ai_grant_schemas"]
-            reused = json.loads(post_apply.bootstrap_payload(context, passwords, *files))
-            self.assertEqual(reused["inputs"]["DEMO_SCHEMAS"], "")
+            key_path = Path(directory) / "runtime.pem"
+            identity_path = Path(directory) / "identity.json"
+            pair = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            key = pair.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                     serialization.NoEncryption())
+            public_der = pair.public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo,
+            )
+            fingerprint = hashlib.md5(public_der, usedforsecurity=False).digest().hex(":")
+            identity = {"user": "ocid1.user.oc1..runtime", "tenancy": "ocid1.tenancy.oc1..fixture",
+                        "fingerprint": fingerprint}
+            operator = {**identity, "user": "ocid1.user.oc1..operator", "fingerprint": "00:" * 15 + "00"}
+            key_path.write_bytes(key)
+            key_path.chmod(0o600)
+            identity_path.write_text(json.dumps(identity))
+            identity_path.chmod(0o600)
+            environment = {
+                "DEPLOY_STUDIO_RUNTIME_OCI_IDENTITY": str(identity_path),
+                "DEPLOY_STUDIO_RUNTIME_OCI_KEY": str(key_path),
+            }
+            self.assertEqual(post_apply.runtime_signing_identity(environment, operator), (identity, key.decode()))
+            with self.assertRaisesRegex(post_apply.BootstrapError, "differ from the operator"):
+                post_apply.runtime_signing_identity(environment, {**operator, "fingerprint": fingerprint})
+            with self.assertRaisesRegex(post_apply.BootstrapError, "dedicated runtime OCI user"):
+                post_apply.runtime_signing_identity(environment, {**operator, "user": identity["user"]})
+            with self.assertRaisesRegex(post_apply.BootstrapError, "protected, dedicated"):
+                post_apply.runtime_signing_identity({}, operator)
+            key_path.chmod(0o644)
+            with self.assertRaisesRegex(post_apply.BootstrapError, "private regular files"):
+                post_apply.runtime_signing_identity(environment, operator)
+
+    def test_preflight_uses_synthetic_files_without_connecting_to_oci(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config_file, operator_file, identity_file, runtime_file = (
+                root / name for name in ("operator.conf", "operator.pem", "runtime.json", "runtime.pem")
+            )
+
+            def write_key(path):
+                key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+                path.write_bytes(key.private_bytes(
+                    serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
+                ))
+                path.chmod(0o600)
+                return post_apply.rsa_key_fingerprint(key)
+
+            operator_pin = write_key(operator_file)
+            identity_file.write_text(json.dumps({
+                "user": "ocid1.user.oc1..runtime", "tenancy": "ocid1.tenancy.oc1..fixture",
+                "fingerprint": write_key(runtime_file),
+            }))
+            identity_file.chmod(0o600)
+            config_file.write_text(
+                "[DEFAULT]\nuser=ocid1.user.oc1..operator\ntenancy=ocid1.tenancy.oc1..fixture\n"
+                f"region=us-ashburn-1\nfingerprint={operator_pin}\nkey_file={operator_file}\n"
+            )
+            config_file.chmod(0o600)
+            command = [sys.executable, str(Path(post_apply.__file__).resolve()), "--preflight"]
+            env = {**os.environ, "DEPLOY_STUDIO_OCI_CONFIG": str(config_file), "DEPLOY_STUDIO_OCI_KEY": str(operator_file),
+                   "DEPLOY_STUDIO_RUNTIME_OCI_IDENTITY": str(identity_file), "DEPLOY_STUDIO_RUNTIME_OCI_KEY": str(runtime_file)}
+            passed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(passed.returncode, 0, passed.stderr)
+            self.assertEqual(passed.stdout, "Protected operator and runtime identity inputs validated.\n")
+            env["DEPLOY_STUDIO_RUNTIME_OCI_KEY"] = str(operator_file)
+            failed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(failed.returncode, 1)
+            self.assertIn("differ from the operator", failed.stderr)
+            self.assertNotIn(operator_pin, failed.stderr)
+
+    def test_console_retries_readiness_before_issuing_a_host_pin(self):
+        key = base64.b64encode(b"synthetic SSH key for boot readiness")
+        client = Mock()
+        client.create_instance_console_connection.return_value.data.id = "console-fixture"
+        capture = client.capture_console_history
+        capture.side_effect = [SimpleNamespace(data=SimpleNamespace(id=identifier)) for identifier in ("first", "second")]
+        client.get_console_history_content.side_effect = [
+            SimpleNamespace(data=b"cloud-init is booting"), SimpleNamespace(data=b"CTN_ANALYZER_HOST_KEY " + key),
+        ]
+        with (
+            patch.object(post_apply.oci.pagination, "list_call_get_all_results", return_value=SimpleNamespace(data=[])),
+            patch.object(post_apply, "wait_for_state"),
+            patch.object(post_apply.time, "sleep"),
+        ):
+            self.assertTrue(post_apply.authenticated_host_pins(client, "compartment", "instance", "public-key"))
+        self.assertEqual(client.delete_console_history.call_args_list, [call("first"), call("second")])

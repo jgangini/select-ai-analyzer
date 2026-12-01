@@ -1,0 +1,12 @@
+# Documentation addresses and synthetic identifiers. Copy outside Git for local
+# replanning with mock providers only.
+tenancy_ocid                        = "ocid1.tenancy.oc1..synthetic"
+compartment_ocid                    = "ocid1.compartment.oc1..synthetic"
+region                              = "us-ashburn-1"
+objectstorage_namespace             = "synthetic"
+source_commit_sha                   = "0123456789abcdef0123456789abcdef01234567"
+executor_ssh_cidr                   = "192.0.2.10/32"
+viewer_ssh_cidr                     = "198.51.100.10/32"
+viewer_ssh_public_key                = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+autonomous_database_admin_password  = "SyntheticDbPass42"
+autonomous_database_wallet_password = "SyntheticWallet42"

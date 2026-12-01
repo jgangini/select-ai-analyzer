@@ -27,6 +27,11 @@ resource "oci_core_instance" "linux_instance" {
   display_name        = local.instance_display_name
 
   lifecycle {
+    precondition {
+      condition     = (var.viewer_ssh_cidr == "") == (var.viewer_ssh_public_key == "")
+      error_message = "Configure both the viewer SSH CIDR and public key, or leave both empty."
+    }
+
     ignore_changes = [
       source_details[0].source_id,
     ]
@@ -45,57 +50,17 @@ resource "oci_core_instance" "linux_instance" {
   create_vnic_details {
     subnet_id        = oci_core_subnet.subnet.id
     assign_public_ip = true
+    nsg_ids          = []
   }
 
   metadata = {
     ssh_authorized_keys = tls_private_key.instance_ssh.public_key_openssh
     user_data = base64encode(templatefile("${path.module}/templatefile/user_data.sh", {
-      source_repo_url   = var.source_repo_url
-      source_ref        = var.source_ref
-      source_commit_sha = var.source_commit_sha
+      source_repo_url       = var.source_repo_url
+      viewer_ssh_public_key = var.viewer_ssh_public_key
+      executor_ssh_cidr     = var.executor_ssh_cidr
+      viewer_ssh_cidr       = var.viewer_ssh_cidr
+      source_commit_sha     = var.source_commit_sha
     }))
-  }
-}
-
-resource "null_resource" "wait_for_userdata" {
-  depends_on = [oci_core_instance.linux_instance]
-
-  triggers = {
-    instance_id = oci_core_instance.linux_instance.id
-  }
-
-  connection {
-    type        = "ssh"
-    host        = oci_core_instance.linux_instance.public_ip
-    user        = "opc"
-    private_key = tls_private_key.instance_ssh.private_key_pem
-    timeout     = "40m"
-  }
-
-  provisioner "remote-exec" {
-    inline = [
-      <<-EOT
-      for attempt in $(seq 1 480); do
-        if [ -f /var/local/userdata.done ]; then
-          exit 0
-        fi
-
-        status="$(sudo cloud-init status --long 2>/dev/null || true)"
-        if echo "$status" | grep -q "status: error"; then
-          printf '%s\n' "cloud-init failed before /var/local/userdata.done was created."
-          printf '%s\n' "$status"
-          sudo tail -n 200 /var/log/cloud-init-output.log || true
-          exit 1
-        fi
-        sleep 5
-      done
-
-      printf '%s\n' "Timed out waiting for /var/local/userdata.done."
-      sudo tail -n 200 /var/log/cloud-init-output.log || true
-      exit 1
-      EOT
-      ,
-      "cat /home/opc/startup_info.txt | sed 's/\\[PUBLIC-IP\\]/${oci_core_instance.linux_instance.public_ip}/g'",
-    ]
   }
 }

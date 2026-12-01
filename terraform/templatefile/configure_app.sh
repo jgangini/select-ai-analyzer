@@ -2,7 +2,7 @@
 set -euo pipefail
 
 BOOTSTRAP_DIR="/home/opc/ctn-bootstrap"
-RUNTIME_DIR="/opt/cloudtechnext/select-ai-analyzer/runtime"
+RUNTIME_DIR="/opt/cloudtechnext/select-ai-analyzer-runtime"
 WALLET_DIR="$RUNTIME_DIR/wallet"
 KEYS_DIR="$RUNTIME_DIR/keys"
 DATA_DIR="$RUNTIME_DIR/data"
@@ -38,23 +38,31 @@ sudo rm -f /var/local/select-ai-analyzer-setup.done
 
 python3 - <<'PY'
 import base64
-import configparser
 import io
 import json
 import os
 import re
 import stat
 import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
 
 bootstrap_dir = Path("/home/opc/ctn-bootstrap")
-runtime_dir = Path("/opt/cloudtechnext/select-ai-analyzer/runtime")
+runtime_dir = Path("/opt/cloudtechnext/select-ai-analyzer-runtime")
 wallet_dir = runtime_dir / "wallet"
 api_base = "http://127.0.0.1:8012/api"
 app_name = "select-ai-analyzer"
 
+def safe_exception(_type, error, _traceback):
+    if isinstance(error, RuntimeError) and type(error) is RuntimeError:
+        print(str(error), file=sys.stderr)
+    else:
+        print("Private bootstrap input or operation failed.", file=sys.stderr)
+
+
+sys.excepthook = safe_exception
 payload_path = bootstrap_dir / "payload.json"
 fd = os.open(payload_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 with os.fdopen(fd, encoding="utf-8") as stream:
@@ -69,7 +77,7 @@ with os.fdopen(fd, encoding="utf-8") as stream:
     payload_path.unlink()
     payload = json.load(stream)
 
-required_strings = ("config", "key", "wallet_b64", "region", "compartment_id", "namespace", "bucket_name")
+required_strings = ("key", "wallet_b64", "region", "compartment_id", "namespace", "bucket_name")
 if not isinstance(payload, dict) or any(not isinstance(payload.get(field), str) for field in required_strings):
     raise RuntimeError("Bootstrap payload has invalid connection fields")
 secrets = payload.get("inputs")
@@ -80,9 +88,11 @@ required_inputs = (
 if not isinstance(secrets, dict) or any(not isinstance(secrets.get(field), str) for field in required_inputs):
     raise RuntimeError("Bootstrap payload has invalid application inputs")
 
-config = configparser.ConfigParser(interpolation=None)
-config.read_string(payload["config"])
-oci_config = config.defaults()
+oci_identity = payload.get("oci_identity")
+if not isinstance(oci_identity, dict) or set(oci_identity) != {"user", "fingerprint", "tenancy"} or any(
+    not isinstance(value, str) or not value for value in oci_identity.values()
+):
+    raise RuntimeError("Bootstrap requires a dedicated runtime OCI identity")
 runtime_key = runtime_dir / "keys" / "key.pem"
 key_fd = os.open(runtime_key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
 with os.fdopen(key_fd, "w", encoding="utf-8") as stream:
@@ -91,7 +101,17 @@ with os.fdopen(key_fd, "w", encoding="utf-8") as stream:
 
 wallet_bytes = base64.b64decode(payload["wallet_b64"], validate=True)
 with zipfile.ZipFile(io.BytesIO(wallet_bytes)) as archive:
-    archive.extractall(wallet_dir)
+    members = archive.infolist()
+    if (not members or sum(member.file_size for member in members) > 16 * 1024 * 1024
+            or len({member.filename for member in members}) != len(members)
+            or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", member.filename) for member in members)):
+        raise RuntimeError("Bootstrap wallet must contain only regular, flat wallet files")
+    for member in members:
+        wallet_file = wallet_dir / member.filename
+        fd = os.open(wallet_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(archive.read(member))
 
 
 def docker_exec(arguments, body, timeout):
@@ -268,9 +288,9 @@ request_json(
 
 oci_payload = {
     "compartment_id": payload["compartment_id"],
-    "user": oci_config.get("user", ""),
-    "fingerprint": oci_config.get("fingerprint", ""),
-    "tenancy": oci_config.get("tenancy", ""),
+    "user": oci_identity["user"],
+    "fingerprint": oci_identity["fingerprint"],
+    "tenancy": oci_identity["tenancy"],
     "region": payload["region"],
     "key_file": "/app/apps/backend/keys/key.pem",
     "namespace": payload["namespace"],
@@ -304,7 +324,7 @@ if demo_schemas:
         codes = oracle_error_codes(demo_load.stderr)
         detail = f": {codes}" if codes else ""
         raise RuntimeError(f"Demo data load failed{detail}")
-    print(demo_load.stdout.decode("utf-8").rstrip())
+    print("Selected demo data loaded.")
 
 setup_status = request_json("GET", "/setup/check")
 if setup_status.get("completed") is not True:
@@ -327,11 +347,13 @@ if selected_demos:
         timeout=350,
     )
     if demo_check.returncode:
-        raise RuntimeError(demo_check.stderr.decode("utf-8").strip() or "Select AI demo verification failed")
-    print(demo_check.stdout.decode("utf-8").rstrip())
+        codes = oracle_error_codes(demo_check.stderr)
+        detail = f": {codes}" if codes else ""
+        raise RuntimeError(f"Select AI demo verification failed{detail}")
+    print("Selected demo queries and starter questions verified.")
 
 summary = {
-    "application_url": "http://[PUBLIC-IP]",
+    "application_url": "http://127.0.0.1:8080",
     "login_user": secrets["APPLICATION_USERNAME"],
     "database_user": app_agent_user,
     "wallet_dsn": dsn,
@@ -349,11 +371,10 @@ PY
 cat >/home/opc/startup_info.txt <<'INFO'
 Select AI Analyzer is ready.
 
-Application URL: http://[PUBLIC-IP]
-SSH user: opc
+Application: http://127.0.0.1:8080 through the viewer SSH tunnel.
 Container: select-ai-analyzer
 Setup flow: automated by CloudTechNext after Resource Manager Apply.
-Persistent runtime: /opt/cloudtechnext/select-ai-analyzer/runtime
+Persistent runtime: /opt/cloudtechnext/select-ai-analyzer-runtime
 
 Useful commands:
   docker ps

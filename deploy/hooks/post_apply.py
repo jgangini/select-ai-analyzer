@@ -8,14 +8,17 @@ import json
 import os
 import re
 import secrets
+import stat
 import subprocess
+import sys
 import tempfile
 import time
 from contextlib import suppress
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import oci
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
 from oci.core.models import CaptureConsoleHistoryDetails, CreateInstanceConsoleConnectionDetails
 
 INBOX = "/home/opc/ctn-bootstrap"
@@ -63,7 +66,7 @@ def deployment_vm(client, context):
     host = str(ipaddress.IPv4Address(vm["public_ip"]))
     instance_id = outputs["instance_id"]
     if (not instance_id.startswith("ocid1.instance.") or instance_id != vm["id"]
-            or urlsplit(outputs["application_url"]).hostname != host):
+            or outputs["ssh_host"] != host):
         raise BootstrapError("The Resource Manager state does not match this deployment's VM outputs.")
     return instance_id, host, key["private_key_pem"], key["public_key_openssh"]
 
@@ -95,13 +98,12 @@ def host_pins(history):
     return pins
 
 
-def authenticated_host_pins(client, compartment, instance_id, client_public_key):
+def authenticated_host_pins(client, compartment, instance_id, client_public_key, boot_timeout=2400):
     connections = oci.pagination.list_call_get_all_results(
         client.list_instance_console_connections, compartment, instance_id=instance_id
     ).data
     existing = next((c for c in connections if c.lifecycle_state in {"ACTIVE", "CREATING"}), None)
     owned_connection = None
-    history_id = None
     try:
         if existing is None:
             existing = client.create_instance_console_connection(CreateInstanceConsoleConnectionDetails(
@@ -109,17 +111,22 @@ def authenticated_host_pins(client, compartment, instance_id, client_public_key)
             )).data
             owned_connection = existing.id
         wait_for_state(client.get_instance_console_connection, existing.id, "ACTIVE", {"CREATING"}, 90)
-        capture = client.capture_console_history(CaptureConsoleHistoryDetails(
-            instance_id=instance_id, display_name="Select AI Analyzer host verification",
-        )).data
-        history_id = capture.id
-        wait_for_state(client.get_console_history, history_id, "SUCCEEDED", {"REQUESTED", "GETTING-HISTORY"}, 90)
-        history = client.get_console_history_content(history_id, offset=0, length=1024 * 1024).data
-        return host_pins(history)
+        deadline = time.monotonic() + boot_timeout
+        while time.monotonic() < deadline:
+            capture = client.capture_console_history(CaptureConsoleHistoryDetails(
+                instance_id=instance_id, display_name="Select AI Analyzer host verification",
+            )).data
+            try:
+                wait_for_state(client.get_console_history, capture.id, "SUCCEEDED", {"REQUESTED", "GETTING-HISTORY"}, 90)
+                history = client.get_console_history_content(capture.id, offset=0, length=1024 * 1024).data
+                if HOST_MARKER.search(history):
+                    return host_pins(history)
+            finally:
+                with suppress(oci.exceptions.ServiceError):
+                    client.delete_console_history(capture.id)
+            time.sleep(15)
+        raise BootstrapError("Timed out waiting for the VM readiness marker and verified SSH identity.")
     finally:
-        if history_id:
-            with suppress(oci.exceptions.ServiceError):
-                client.delete_console_history(history_id)
         if owned_connection:
             with suppress(oci.exceptions.ServiceError):
                 client.delete_instance_console_connection(owned_connection)
@@ -190,13 +197,13 @@ def selected_demo_schemas(inputs):
     return demos
 
 
-def bootstrap_payload(context, private_inputs, config_path, key_path, wallet_path):
+def bootstrap_payload(context, private_inputs, runtime_identity, runtime_key, wallet):
     inputs = context["inputs"]
     outputs = context["terraform_outputs"]
     return json.dumps({
-        "config": config_path.read_text(encoding="utf-8"),
-        "key": key_path.read_text(encoding="utf-8"),
-        "wallet_b64": base64.b64encode(wallet_path.read_bytes()).decode("ascii"),
+        "oci_identity": runtime_identity,
+        "key": runtime_key,
+        "wallet_b64": base64.b64encode(wallet).decode("ascii"),
         "region": context["region"],
         "compartment_id": context["compartment"]["id"],
         "namespace": outputs["objectstorage_namespace"],
@@ -211,17 +218,77 @@ def bootstrap_payload(context, private_inputs, config_path, key_path, wallet_pat
     }, separators=(",", ":")).encode("utf-8")
 
 
+def private_bytes(path, max_size=2 * 1024 * 1024):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid()
+                or metadata.st_mode & 0o077 or metadata.st_size > max_size):
+            raise BootstrapError("Bootstrap files must be private regular files owned by the executor.")
+        data = stream.read(max_size + 1)
+        if len(data) > max_size:
+            raise BootstrapError("A bootstrap file exceeds the allowed size.")
+        return data
+
+
+def rsa_key_fingerprint(private_key):
+    public_key = private_key.public_key().public_bytes(
+        serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return hashlib.md5(public_key, usedforsecurity=False).digest().hex(":")
+
+
+def runtime_signing_identity(environment, operator):
+    try:
+        identity_source = private_bytes(environment["DEPLOY_STUDIO_RUNTIME_OCI_IDENTITY"], 8192)
+        key = private_bytes(environment["DEPLOY_STUDIO_RUNTIME_OCI_KEY"], 16384)
+    except KeyError:
+        raise BootstrapError("The executor must supply a protected, dedicated runtime OCI identity and key.") from None
+    identity = json.loads(identity_source)
+    if not isinstance(identity, dict) or set(identity) != {"user", "tenancy", "fingerprint"}:
+        raise BootstrapError("The runtime OCI identity must declare its user, tenancy and fingerprint.")
+    if (not isinstance(identity["user"], str) or not identity["user"].startswith("ocid1.user.")
+            or identity["user"] == operator["user"] or identity["tenancy"] != operator["tenancy"]):
+        raise BootstrapError("Use a dedicated runtime OCI user in the deployment tenancy.")
+    try:
+        private_key = serialization.load_pem_private_key(key, password=None)
+    except (ValueError, TypeError):
+        raise BootstrapError("The runtime OCI key must be an unencrypted RSA PEM in the protected channel.") from None
+    if not isinstance(private_key, rsa.RSAPrivateKey) or private_key.key_size < 2048:
+        raise BootstrapError("The runtime OCI key must be RSA with at least 2048 bits.")
+    fingerprint = rsa_key_fingerprint(private_key)
+    if fingerprint == operator["fingerprint"].lower() or identity["fingerprint"] != fingerprint:
+        raise BootstrapError("The runtime key must match its own fingerprint and differ from the operator key.")
+    return identity, key.decode("ascii")
+
+
+def load_identities(environment):
+    config_path = environment["DEPLOY_STUDIO_OCI_CONFIG"]
+    key_path = environment["DEPLOY_STUDIO_OCI_KEY"]
+    # The SDK consumes these executor-only files to authenticate Resource Manager and Compute.
+    private_bytes(config_path, 8192)
+    pem = private_bytes(key_path, 16384)
+    operator = oci.config.from_file(config_path)
+    operator["key_file"] = key_path
+    passphrase = operator.get("pass_phrase")
+    try:
+        private_key = serialization.load_pem_private_key(pem, password=passphrase.encode() if passphrase else None)
+    except (ValueError, TypeError):
+        raise BootstrapError("The executor could not open the operator key.") from None
+    if not isinstance(private_key, rsa.RSAPrivateKey) or rsa_key_fingerprint(private_key) != operator["fingerprint"].lower():
+        raise BootstrapError("The operator key must match its configured OCI fingerprint.")
+    return operator, *runtime_signing_identity(environment, operator)
+
+
 def run(environment):
-    config_path = Path(environment["DEPLOY_STUDIO_OCI_CONFIG"])
-    key_path = Path(environment["DEPLOY_STUDIO_OCI_KEY"])
-    wallet_path = Path(environment["DEPLOY_STUDIO_ADB_WALLET"])
-    context = json.loads(Path(environment["DEPLOY_STUDIO_CONTEXT"]).read_text(encoding="utf-8"))
-    private_inputs = json.loads(Path(environment["DEPLOY_STUDIO_SECRETS"]).read_text(encoding="utf-8"))["inputs"]
-    config = oci.config.from_file(str(config_path))
-    config.update(key_file=str(key_path), region=context["region"])
+    config, identity, runtime_key = load_identities(environment)
+    context = json.loads(private_bytes(environment["DEPLOY_STUDIO_CONTEXT"]))
+    private_inputs = json.loads(private_bytes(environment["DEPLOY_STUDIO_SECRETS"]))["inputs"]
+    wallet = private_bytes(environment["DEPLOY_STUDIO_ADB_WALLET"], 1024 * 1024)
+    config["region"] = context["region"]
+    payload = bootstrap_payload(context, private_inputs, identity, runtime_key, wallet)
     instance_id, host, client_key, public_key = deployment_vm(oci.resource_manager.ResourceManagerClient(config), context)
     pins = authenticated_host_pins(oci.core.ComputeClient(config), context["compartment"]["id"], instance_id, public_key)
-    payload = bootstrap_payload(context, private_inputs, config_path, key_path, wallet_path)
     with tempfile.TemporaryDirectory(prefix="analyzer-sftp-") as directory:
         client_key_path = Path(directory) / "identity.pem"
         client_key_path.write_text(client_key, encoding="ascii")
@@ -231,6 +298,17 @@ def run(environment):
 
 
 def main():
+    if sys.argv[1:] == ["--preflight"]:
+        try:
+            load_identities(os.environ)
+        except BootstrapError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        except (OSError, KeyError, ValueError, oci.exceptions.InvalidConfig):
+            print("The protected bootstrap identities could not be read.", file=sys.stderr)
+            return 1
+        print("Protected operator and runtime identity inputs validated.")
+        return 0
     output = Path(os.environ["DEPLOY_STUDIO_OUTPUT"])
     try:
         demos = run(os.environ)
