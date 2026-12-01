@@ -41,12 +41,21 @@ _SALES_RANKING_EXCLUSION_START = re.compile(
     r"\b(?:no\s+(?:muestres|mostrar|incluir|listar|enumerar)|sin\s+mostrar|excluye)\b",
     re.IGNORECASE,
 )
+_SALES_HARD_BOUNDARY = r"[;:.!?¿¡\r\n]|\bpero\b"
 _SALES_CLAUSE_BOUNDARY = re.compile(
-    r",[^\S\r\n]*por[^\S\r\n]+favor[^\S\r\n]*(?P<courtesy_end>[,;])|[,;:.!?¿¡\r\n]|\bpero\b",
+    r",[^\S\r\n]*por[^\S\r\n]+favor[^\S\r\n]*(?P<courtesy_end>[,;])|,|" + _SALES_HARD_BOUNDARY,
     re.IGNORECASE,
 )
-_SALES_COORDINATION_START = re.compile(r"[^\S\r\n]*(?:y|e)\b", re.IGNORECASE)
-_SALES_REQUEST_WORDS = re.compile(r"\w+")
+_SALES_PREFIX_END = re.compile(_SALES_HARD_BOUNDARY, re.IGNORECASE)
+_SALES_PREFIX_WORDS = re.compile(
+    r"""
+    (?P<adjunct_determiner>
+        \b(?:a|con|de|en|para|por|sobre)[^\S\r\n]+(?:est[ea]s?|estos|es[ea]s?|esos)\b
+    )(?=[^\S\r\n]+\w)
+    | \w+
+    """,
+    re.IGNORECASE | re.VERBOSE,
+)
 _SALES_COORDINATED_NEGATION_WORDS = {"ni", "tampoco"}
 _SALES_OBJECT_WORDS = {
     "el", "la", "los", "las", "un", "una", "unos", "unas",
@@ -70,42 +79,27 @@ class _SalesClausePrefix(Enum):
     OTHER = auto()
 
 
-def _sales_clause_prefix(question: str, start: int) -> _SalesClausePrefix:
-    # Inspect the clause prefix in order. A verb inside a negated object does
-    # not open a request, and a modal can be followed by an explicit negation.
-    boundary = _SALES_CLAUSE_BOUNDARY.search(question, start)
+def _sales_clause_prefix(question: str, start: int) -> tuple[_SalesClausePrefix, int]:
+    # Commas can set off modifiers before the operator. Stop at the object
+    # so a verb in its relative clause cannot start a new request.
+    boundary = _SALES_PREFIX_END.search(question, start)
     end = boundary.start() if boundary else len(question)
     has_modal = False
-    for match in _SALES_REQUEST_WORDS.finditer(question, start, end):
+    for match in _SALES_PREFIX_WORDS.finditer(question, start, end):
+        if match.group("adjunct_determiner"):
+            # A demonstrative governed by a preposition can introduce an adjunct.
+            continue
         word = match.group().lower()
         if word in _SALES_COORDINATED_NEGATION_WORDS:
-            return _SalesClausePrefix.COORDINATED_NEGATION
+            return _SalesClausePrefix.COORDINATED_NEGATION, match.end()
         if word in {"no", "sin"}:
-            return _SalesClausePrefix.OTHER
+            return _SalesClausePrefix.OTHER, start
         if word in _SALES_OBJECT_WORDS:
             break
         if _SALES_REQUEST_VERB.fullmatch(word):
-            return _SalesClausePrefix.REQUEST
+            return _SalesClausePrefix.REQUEST, match.end()
         has_modal = has_modal or word in _SALES_REQUEST_MODALS
-    return _SalesClausePrefix.REQUEST if has_modal else _SalesClausePrefix.OTHER
-
-
-def _sales_negation_after_aside(question: str, start: int) -> int | None:
-    if not _SALES_COORDINATION_START.match(question, start):
-        return None
-    opening = _SALES_CLAUSE_BOUNDARY.search(question, start)
-    if not opening or (opening.group("courtesy_end") or opening.group()) != ",":
-        return None
-    if opening.group("courtesy_end"):
-        end = opening.end()
-    else:
-        closing = _SALES_CLAUSE_BOUNDARY.search(question, opening.end())
-        if not closing or closing.group() != ",":
-            return None
-        if _sales_clause_prefix(question, opening.end()) is not _SalesClausePrefix.OTHER:
-            return None
-        end = closing.end()
-    return end if _sales_clause_prefix(question, end) is _SalesClausePrefix.COORDINATED_NEGATION else None
+    return (_SalesClausePrefix.REQUEST if has_modal else _SalesClausePrefix.OTHER), start
 
 
 def _sales_exclusion_end(question: str, start: int) -> int:
@@ -114,15 +108,10 @@ def _sales_exclusion_end(question: str, start: int) -> int:
         position = boundary.end()
         courtesy_end = boundary.group("courtesy_end")
         if (courtesy_end or boundary.group()) in {",", ";"}:
-            prefix = _sales_clause_prefix(question, position)
+            prefix, operator_end = _sales_clause_prefix(question, position)
             if prefix is _SalesClausePrefix.COORDINATED_NEGATION:
+                position = operator_end
                 continue
-            if prefix is _SalesClausePrefix.OTHER:
-                after_aside = _sales_negation_after_aside(question, position)
-                if after_aside is not None:
-                    # Advance past both commas before looking for the next clause.
-                    position = after_aside
-                    continue
             # A courtesy aside with commas can interrupt the excluded object.
             if courtesy_end == "," and prefix is not _SalesClausePrefix.REQUEST:
                 continue

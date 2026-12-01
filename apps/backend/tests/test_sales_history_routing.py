@@ -1,4 +1,6 @@
+import json
 import unicodedata
+from pathlib import Path
 
 import pytest
 
@@ -353,3 +355,16 @@ def test_sales_ranking_keeps_negated_object_with_relative_clause(
     service = CatalogService(synthetic_catalog(size))
 
     assert service.resolve_scoped_objects(question_form(question, form)) == [TRANSACTIONS]
+
+
+_FIXED_CLAUSE_MATRIX = [
+    json.loads(line)
+    for line in Path(__file__).with_name("matriz-fija-dep96.jsonl").read_text(encoding="utf-8").splitlines()
+]
+
+
+@pytest.mark.parametrize("case", _FIXED_CLAUSE_MATRIX, ids=lambda case: case["id"])
+def test_fixed_sales_clause_matrix(case):
+    service = CatalogService(synthetic_catalog(case["catalogo"]))
+
+    assert service.resolve_scoped_objects(case["consulta"]) == case["esperado"]
