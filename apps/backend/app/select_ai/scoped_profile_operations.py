@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from typing import Any
 
 from apps.backend.app.core.select_ai_constants import APP_SCHEMA, SCOPED_PROFILE_LIMIT
@@ -39,8 +40,13 @@ _SALES_RANKING_EXCLUSION = re.compile(
     r"""
     \b(?:no\s+(?:muestres|mostrar|incluir|listar|enumerar)|sin\s+mostrar|excluye)\b
     (?:
-        ,[^\S\r\n]*por[^\S\r\n]+favor[^\S\r\n]*,  # Keep a courtesy aside within the exclusion.
-        | (?!\bpero\b)[^,;:.!?¿¡\r\n]             # Stop at a new clause.
+        ,[^\S\r\n]*por[^\S\r\n]+favor[^\S\r\n]*,
+        # A courtesy aside can introduce a new request after its closing comma.
+        (?![^\S\r\n]*(?:y[^\S\r\n]+)?
+            (?:muestra|muéstra(?:me|nos)|mostrar|muestre|lista|listar|liste|
+               enumera|enumerar|enumere|incluye|incluir|incluya|dime|dinos|dame|danos|
+               presenta|indica|quiero|necesito|puedes|puede|podrías|podría)\b)
+        | (?!\bpero\b)[^,;:.!?¿¡\r\n]
     )*
     """,
     re.IGNORECASE | re.VERBOSE,
@@ -48,7 +54,8 @@ _SALES_RANKING_EXCLUSION = re.compile(
 
 
 def _requests_sales_history_ranking(question: str, question_tokens: set[str]) -> bool:
-    affirmative_question, exclusions = _SALES_RANKING_EXCLUSION.subn(" ", str(question or ""))
+    normalized_question = unicodedata.normalize("NFC", str(question or ""))
+    affirmative_question, exclusions = _SALES_RANKING_EXCLUSION.subn(" ", normalized_question)
     ranking_tokens = _tokenize_for_match(affirmative_question) if exclusions else question_tokens
     return {"MAYOR", "FACTURACION", "VENTAS", "HISTORICAS"} <= ranking_tokens and bool(
         ranking_tokens & _SALES_RANKING_PRODUCT_TERMS

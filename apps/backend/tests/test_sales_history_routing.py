@@ -127,6 +127,42 @@ COMPOUND_QUESTIONS = [
         SALES,
         id="inciso-con-sales-explicita",
     ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, muestra los tres {RANKING}.",
+        SALES,
+        id="ranking-despues-de-por-favor-con-coma",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor; muestra los tres {RANKING}.",
+        SALES,
+        id="ranking-despues-de-por-favor-con-punto-y-coma",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, pero muestra los tres {RANKING}.",
+        SALES,
+        id="ranking-despues-de-por-favor-con-pero",
+    ),
+    pytest.param(
+        f"No listar, POR FAVOR, los {RANKING}. ¿Qué productos hay?",
+        TRANSACTIONS,
+        id="exclusion-despues-de-por-favor-en-mayusculas",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, y enumera los tres {RANKING}.",
+        SALES,
+        id="ranking-despues-de-por-favor-con-otro-verbo",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, muéstrame los tres {RANKING}.",
+        SALES,
+        id="ranking-despues-de-por-favor-con-verbo-acentuado",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, muestra los tres {RANKING}. "
+        "Usa FLEXCUBE_DEMO.FLEX_EXT_ACCOUNT_TRANSACTIONS.",
+        TRANSACTIONS,
+        id="ranking-despues-de-por-favor-con-tabla-explicita",
+    ),
 ]
 
 
