@@ -126,9 +126,21 @@ class DeployStudioContractTests(unittest.TestCase):
         group = next(group for group in form["groups"] if group["id"] == "application_vm")
         names = {"runtime_oci_identity", "runtime_oci_key"}
         self.assertEqual({item["name"] for item in group["items"] if item["kind"] == "file"}, names)
-        self.assertEqual({item["name"] for item in form["files"] if item["required"]}, names)
+        self.assertEqual(
+            {item["name"]: item.get("environment") for item in form["files"] if item["required"]},
+            {
+                "runtime_oci_identity": "DEPLOY_STUDIO_RUNTIME_OCI_IDENTITY",
+                "runtime_oci_key": "DEPLOY_STUDIO_RUNTIME_OCI_KEY",
+            },
+        )
         self.assertTrue((ROOT / self.contract["preflight"]["entrypoint"]).is_file())
         self.assertLessEqual(self.contract["post_apply"]["timeout_seconds"], 3600)
+
+    def test_cidr_patterns_fit_the_worker_limit(self) -> None:
+        for field in self.contract["form"]["fields"]:
+            if field["name"] in {"executor_ssh_cidr", "viewer_ssh_cidr"}:
+                with self.subTest(field=field["name"]):
+                    self.assertLessEqual(len(field["pattern"]), 256)
 
     def test_vm_uses_only_a_loopback_tunnel_and_component_ingress(self):
         network = (ROOT / "terraform/b_oci_core_vcn.tf").read_text()

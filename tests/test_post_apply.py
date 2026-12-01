@@ -18,6 +18,55 @@ from deploy.hooks import post_apply
 
 
 class PostApplyTests(unittest.TestCase):
+    def test_worker_preflight_uses_only_context_and_writes_sanitized_result(self):
+        key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI" + "A" * 42 + "/"
+        valid = {
+            "executor_ssh_cidr": "192.0.2.0/27",
+            "viewer_ssh_cidr": "198.51.100.10/32",
+            "viewer_ssh_public_key": key,
+        }
+        cases = [
+            ({}, []),
+            ({"viewer_ssh_cidr": "198.51.100.10/24"}, ["viewer_ssh_cidr"]),
+            ({"executor_ssh_cidr": "192.0.2.10/28"}, ["executor_ssh_cidr"]),
+            ({"viewer_ssh_public_key": "SYNTHETIC_INVALID_VALUE"}, ["viewer_ssh_public_key"]),
+            ({"viewer_ssh_public_key": None}, ["viewer_ssh_public_key"]),
+        ]
+        command = [sys.executable, str(Path(post_apply.__file__).with_name("preflight.py"))]
+        with tempfile.TemporaryDirectory() as directory:
+            context = Path(directory) / "context.json"
+            result = Path(directory) / "result.json"
+            for mode in ("new", "existing"):
+                for overrides, rejected in cases:
+                    with self.subTest(mode=mode, rejected=rejected, overrides=overrides):
+                        context.write_text(json.dumps({"inputs": {
+                            **valid, **overrides, "autonomous_database_mode": mode,
+                        }}))
+                        completed = subprocess.run(command, env={
+                            "DEPLOY_STUDIO_CONTEXT": str(context),
+                            "DEPLOY_STUDIO_RESULT": str(result),
+                        }, capture_output=True, text=True, timeout=10)
+                        self.assertEqual(completed.returncode, int(bool(rejected)), completed.stderr)
+                        self.assertEqual((completed.stdout, completed.stderr), ("", ""))
+                        raw = result.read_text()
+                        payload = json.loads(raw)
+                        self.assertEqual(payload["inputs"], {})
+                        self.assertEqual(
+                            [event["name"] for event in payload["events"] if event["status"] == "failed"],
+                            rejected,
+                        )
+                        self.assertEqual(result.stat().st_mode & 0o777, 0o600)
+                        self.assertNotIn("SYNTHETIC_INVALID_VALUE", raw)
+                        self.assertNotIn(key, raw)
+                        result.unlink()
+            context.write_text("{")
+            completed = subprocess.run(command, env={
+                "DEPLOY_STUDIO_CONTEXT": str(context),
+                "DEPLOY_STUDIO_RESULT": str(result),
+            }, capture_output=True, text=True, timeout=10)
+            self.assertEqual(completed.returncode, 1)
+            self.assertEqual(json.loads(result.read_text())["events"][0]["status"], "failed")
+
     def test_host_identity_and_atomic_sftp_payload(self):
         key = b"synthetic SSH host public key identity"
         marker = b"CTN_ANALYZER_HOST_KEY " + base64.b64encode(key)
@@ -196,7 +245,7 @@ class PostApplyTests(unittest.TestCase):
             with self.assertRaisesRegex(post_apply.BootstrapError, "private regular files"):
                 post_apply.runtime_signing_identity(environment, operator)
 
-    def test_preflight_uses_synthetic_files_without_connecting_to_oci(self):
+    def test_direct_identity_check_uses_synthetic_files_without_connecting_to_oci(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             config_file, operator_file, identity_file, runtime_file = (
@@ -222,7 +271,7 @@ class PostApplyTests(unittest.TestCase):
                 f"region=us-ashburn-1\nfingerprint={operator_pin}\nkey_file={operator_file}\n"
             )
             config_file.chmod(0o600)
-            command = [sys.executable, str(Path(post_apply.__file__).with_name("preflight.py"))]
+            command = [sys.executable, str(Path(post_apply.__file__)), "--preflight"]
             env = {**os.environ, "DEPLOY_STUDIO_OCI_CONFIG": str(config_file), "DEPLOY_STUDIO_OCI_KEY": str(operator_file),
                    "DEPLOY_STUDIO_RUNTIME_OCI_IDENTITY": str(identity_file), "DEPLOY_STUDIO_RUNTIME_OCI_KEY": str(runtime_file)}
             passed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)
