@@ -229,6 +229,37 @@ COMPOUND_QUESTIONS = [
         SALES,
         id="ranking-historico-2025",
     ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, y ahora sí que puedes mostrar los tres {RANKING}.",
+        SALES,
+        id="ranking-coma-y-ahora-si-que",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor; y ahora sí que puedes mostrar los tres {RANKING}.",
+        SALES,
+        id="ranking-punto-y-coma-y-ahora-si-que",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, y después sí nos podrías mostrar los tres {RANKING} de 2024.",
+        SALES,
+        id="ranking-despues-si-con-pronombre-y-2024",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, y después sí que nos podrías mostrar los tres {RANKING} de 2024.",
+        SALES,
+        id="ranking-despues-si-que-con-pronombre-y-2024",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, ni listar los tres {RANKING} de 2024. ¿Qué productos hay?",
+        TRANSACTIONS,
+        id="exclusion-coordinada-con-ni-y-2024",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, y ahora sí que puedes mostrar los tres {RANKING}. "
+        "Usa FLEXCUBE_DEMO.FLEX_EXT_ACCOUNT_TRANSACTIONS.",
+        TRANSACTIONS,
+        id="ranking-si-que-con-tabla-explicita",
+    ),
 ]
 
 
