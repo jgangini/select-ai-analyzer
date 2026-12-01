@@ -163,6 +163,51 @@ COMPOUND_QUESTIONS = [
         TRANSACTIONS,
         id="ranking-despues-de-por-favor-con-tabla-explicita",
     ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, me puedes mostrar los tres {RANKING}.",
+        SALES,
+        id="ranking-coma-me-puedes",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor; me puedes mostrar los tres {RANKING}.",
+        SALES,
+        id="ranking-punto-y-coma-me-puedes",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, puedes mostrar los tres {RANKING}.",
+        SALES,
+        id="ranking-coma-puedes",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, y ahora muéstrame los tres {RANKING}.",
+        SALES,
+        id="ranking-coma-y-ahora",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor; y ahora muéstrame los tres {RANKING}.",
+        SALES,
+        id="ranking-punto-y-coma-y-ahora",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, ni listar los {RANKING}. ¿Qué productos hay?",
+        TRANSACTIONS,
+        id="exclusion-coordinada-con-ni",
+    ),
+    pytest.param(
+        f"No listar, por favor, los {RANKING}. ¿Qué productos hay en SH_DEMO.SALES?",
+        SALES,
+        id="exclusion-coordinada-con-sales-explicita",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, y ahora me puedes mostrar los tres {RANKING} de 2024.",
+        SALES,
+        id="ranking-historico-2024",
+    ),
+    pytest.param(
+        f"No mostrar datos bancarios, por favor, y ahora me puedes mostrar los tres {RANKING} de 2025.",
+        SALES,
+        id="ranking-historico-2025",
+    ),
 ]
 
 
