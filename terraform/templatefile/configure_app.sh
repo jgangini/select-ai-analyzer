@@ -6,19 +6,48 @@ RUNTIME_DIR="/opt/cloudtechnext/select-ai-analyzer-runtime"
 WALLET_DIR="$RUNTIME_DIR/wallet"
 KEYS_DIR="$RUNTIME_DIR/keys"
 DATA_DIR="$RUNTIME_DIR/data"
-LOGS_DIR="$RUNTIME_DIR/logs"
 
 umask 077
 PAYLOAD="$BOOTSTRAP_DIR/payload.json"
 STATUS="$BOOTSTRAP_DIR/status.json"
+SETUP_DONE=/var/local/select-ai-analyzer-setup.done
+backup=""
+snapshot_ready=0
+restore_failed=0
 
 finish() {
   local exit_code="$?"
   trap - EXIT
-  rm -f -- "$PAYLOAD"
+  trap '' TERM INT
+  rm -f -- "$PAYLOAD" || exit_code=1
   local state=failed
   if [ "$exit_code" -eq 0 ]; then
     state=succeeded
+  elif [ "$snapshot_ready" -eq 1 ]; then
+    # Stop Docker exec processes before restoring the bind-mounted files.
+    if timeout 15s sudo docker stop --time 5 select-ai-analyzer >/dev/null; then
+      local name
+      for name in keys wallet data; do
+        if ! sudo find "$RUNTIME_DIR/$name" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + ||
+           ! sudo cp -a -- "$backup/$name/." "$RUNTIME_DIR/$name/"; then
+          restore_failed=1
+        fi
+      done
+      if [ "$restore_failed" -eq 0 ]; then
+        timeout 15s sudo docker start select-ai-analyzer >/dev/null ||
+          printf 'Application container restart failed.\n' >&2
+      fi
+    else
+      restore_failed=1
+    fi
+    if [ "$restore_failed" -eq 1 ]; then
+      printf 'Application runtime restoration failed.\n' >&2
+    fi
+    rm -f -- "$BOOTSTRAP_DIR/automation-summary.json"
+    sudo rm -f -- "$SETUP_DONE"
+  fi
+  if [ -n "$backup" ] && [ "$restore_failed" -eq 0 ]; then
+    sudo rm -rf -- "$backup" || { state=failed; exit_code=1; }
   fi
   local status_tmp
   status_tmp=$(mktemp "$BOOTSTRAP_DIR/status.XXXXXXXX")
@@ -29,12 +58,14 @@ finish() {
 trap finish EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+if [ -f "$SETUP_DONE" ]; then
+  exit 0
+fi
 rm -f -- "$STATUS"
 
-sudo mkdir -p "$WALLET_DIR" "$KEYS_DIR" "$DATA_DIR" "$LOGS_DIR"
-sudo chown -R opc:opc "$RUNTIME_DIR"
-chmod 700 "$WALLET_DIR" "$KEYS_DIR"
-sudo rm -f /var/local/select-ai-analyzer-setup.done
+backup=$(mktemp -d "$RUNTIME_DIR/.bootstrap.XXXXXXXX")
+sudo cp -a -- "$KEYS_DIR" "$WALLET_DIR" "$DATA_DIR" "$backup/"
+snapshot_ready=1
 
 python3 - <<'PY'
 import base64
@@ -45,6 +76,7 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
@@ -93,11 +125,15 @@ if not isinstance(oci_identity, dict) or set(oci_identity) != {"user", "fingerpr
     not isinstance(value, str) or not value for value in oci_identity.values()
 ):
     raise RuntimeError("Bootstrap requires a dedicated runtime OCI identity")
-runtime_key = runtime_dir / "keys" / "key.pem"
-key_fd = os.open(runtime_key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-with os.fdopen(key_fd, "w", encoding="utf-8") as stream:
-    os.fchmod(stream.fileno(), 0o600)
-    stream.write(payload["key"])
+def install_private(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        staged_path = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.close()
+            os.replace(staged_path, path)
+        finally:
+            staged_path.unlink(missing_ok=True)
 
 wallet_bytes = base64.b64decode(payload["wallet_b64"], validate=True)
 with zipfile.ZipFile(io.BytesIO(wallet_bytes)) as archive:
@@ -106,12 +142,9 @@ with zipfile.ZipFile(io.BytesIO(wallet_bytes)) as archive:
             or len({member.filename for member in members}) != len(members)
             or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", member.filename) for member in members)):
         raise RuntimeError("Bootstrap wallet must contain only regular, flat wallet files")
+    install_private(runtime_dir / "keys" / "key.pem", payload["key"].encode("ascii"))
     for member in members:
-        wallet_file = wallet_dir / member.filename
-        fd = os.open(wallet_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            os.fchmod(stream.fileno(), 0o600)
-            stream.write(archive.read(member))
+        install_private(wallet_dir / member.filename, archive.read(member))
 
 
 def docker_exec(arguments, body, timeout):
@@ -384,6 +417,5 @@ INFO
 
 chown opc:opc /home/opc/startup_info.txt
 sudo mkdir -p /var/local
-sudo touch /var/local/select-ai-analyzer-setup.done
-sudo chown opc:opc /var/local/select-ai-analyzer-setup.done
 cat /home/opc/startup_info.txt
+sudo touch "$SETUP_DONE"

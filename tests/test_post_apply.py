@@ -30,9 +30,9 @@ class PostApplyTests(unittest.TestCase):
         command = run.call_args.args[0]
         self.assertEqual(command[command.index("--hostpubsha256") + 1], pin)
         self.assertEqual(command[command.index("--upload-file") + 1], "-")
+        self.assertEqual(command[command.index("--create-file-mode") + 1], "0600")
         self.assertEqual(run.call_args.kwargs["input"], b"fixture")
         self.assertFalse(any("fixture" in arg for arg in command))
-        self.assertIn("-chmod 0600 /home/opc/ctn-bootstrap/payload.part", command)
         self.assertIn("-rename /home/opc/ctn-bootstrap/payload.part /home/opc/ctn-bootstrap/payload.json", command)
 
     def test_console_history_response_uses_raw_sdk_bytes_and_cleans_up(self):
@@ -65,6 +65,32 @@ class PostApplyTests(unittest.TestCase):
                 post_apply.provision("192.0.2.10", Path("fixture"), ["incorrect"], b"private")
         transfer.assert_called_once_with("192.0.2.10", Path("fixture"), "incorrect", "status.json")
 
+    def test_interrupted_upload_removes_the_attempt_partial_with_the_same_host_pin(self):
+        for interruption in (CompletedProcess([], 18, b"", b""), KeyboardInterrupt()):
+            with self.subTest(interruption=type(interruption).__name__), tempfile.TemporaryDirectory() as directory:
+                remote = Path(directory)
+                previous = remote / "payload-previous.part"
+                previous.write_bytes(b"previous")
+
+                def transport(command, *, input, **kwargs):
+                    self.assertEqual(command[command.index("--hostpubsha256") + 1], "verified")
+                    path = remote / command[-1].rsplit("/", 1)[-1]
+                    if "--upload-file" in command:
+                        path.write_bytes(input[:1])
+                        if isinstance(interruption, BaseException):
+                            raise interruption
+                        return interruption
+                    if "--quote" in command:
+                        path.unlink()
+                        return CompletedProcess([], 78, b"", b"")
+                    return CompletedProcess([], 78, b"", b"")
+
+                with patch.object(post_apply.subprocess, "run", side_effect=transport):
+                    with self.assertRaises((post_apply.BootstrapError, KeyboardInterrupt)):
+                        post_apply.provision("192.0.2.10", Path("fixture"), ["verified"], b"private")
+                self.assertEqual(list(remote.iterdir()), [previous])
+                self.assertEqual(previous.read_bytes(), b"previous")
+
     def test_delivers_once_and_waits_for_login_status(self):
         attempts = [
             CompletedProcess([], 60, b"", b""),
@@ -73,12 +99,15 @@ class PostApplyTests(unittest.TestCase):
             CompletedProcess([], 0, b'{"state":"succeeded"}', b""),
         ]
         host, key = "192.0.2.10", Path("fixture")
-        with patch.object(post_apply, "transfer", side_effect=attempts) as transfer:
+        with (
+            patch.object(post_apply, "transfer", side_effect=attempts) as transfer,
+            patch.object(post_apply.secrets, "token_hex", return_value="fixture"),
+        ):
             post_apply.provision(host, key, ["incorrect", "verified"], b"private")
         self.assertEqual(transfer.call_args_list, [
             call(host, key, "incorrect", "status.json"),
             call(host, key, "verified", "status.json"),
-            call(host, key, "verified", "payload.part", b"private"),
+            call(host, key, "verified", "incoming/payload-fixture.part", b"private"),
             call(host, key, "verified", "status.json"),
         ])
         with patch.object(post_apply, "transfer", return_value=attempts[-1]) as transfer:
@@ -193,7 +222,7 @@ class PostApplyTests(unittest.TestCase):
                 f"region=us-ashburn-1\nfingerprint={operator_pin}\nkey_file={operator_file}\n"
             )
             config_file.chmod(0o600)
-            command = [sys.executable, str(Path(post_apply.__file__).resolve()), "--preflight"]
+            command = [sys.executable, str(Path(post_apply.__file__).with_name("preflight.py"))]
             env = {**os.environ, "DEPLOY_STUDIO_OCI_CONFIG": str(config_file), "DEPLOY_STUDIO_OCI_KEY": str(operator_file),
                    "DEPLOY_STUDIO_RUNTIME_OCI_IDENTITY": str(identity_file), "DEPLOY_STUDIO_RUNTIME_OCI_KEY": str(runtime_file)}
             passed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=10)

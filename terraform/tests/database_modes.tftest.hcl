@@ -218,6 +218,30 @@ run "reject_invalid_viewer_key" {
   expect_failures = [var.viewer_ssh_public_key]
 }
 
+run "reject_invalid_viewer_key_for_existing_database" {
+  command = plan
+
+  variables {
+    autonomous_database_mode          = "existing"
+    existing_autonomous_database_ocid = "ocid1.autonomousdatabase.oc1.ord.synthetic"
+    viewer_ssh_public_key             = "ssh-ed25519 not-a-public-key"
+  }
+
+  expect_failures = [var.viewer_ssh_public_key]
+}
+
+run "reject_noncanonical_ipv4_for_existing_database" {
+  command = plan
+
+  variables {
+    autonomous_database_mode          = "existing"
+    existing_autonomous_database_ocid = "ocid1.autonomousdatabase.oc1.ord.synthetic"
+    viewer_ssh_cidr                   = "198.51.100.10/24"
+  }
+
+  expect_failures = [var.viewer_ssh_cidr]
+}
+
 run "reject_public_wallet_bucket" {
   command = plan
 

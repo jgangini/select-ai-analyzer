@@ -87,7 +87,7 @@ class DeployStudioContractTests(unittest.TestCase):
         self.assertIn("CTN_ANALYZER_HOST_KEY", userdata)
         self.assertIn("payload.json", userdata)
         self.assertLess(bootstrap.index('"/auth/login"'), bootstrap.index("/app/scripts/check_deployed_demos.py"))
-        self.assertLess(bootstrap.index("/app/scripts/check_deployed_demos.py"), bootstrap.index("sudo touch /var/local/select-ai-analyzer-setup.done"))
+        self.assertLess(bootstrap.index("/app/scripts/check_deployed_demos.py"), bootstrap.index('sudo touch "$SETUP_DONE"'))
         self.assertIn("if selected_demos:", bootstrap)
         self.assertIn("if demo_check.returncode:", bootstrap)
 
@@ -119,7 +119,16 @@ class DeployStudioContractTests(unittest.TestCase):
             {"ssh_host", "ssh_user", "application_url"},
         )
         self.assertIn({"label": "Local tunnel URL", "output": "application_url"}, rows)
-        self.assertFalse(email.get("attachments"))
+        self.assertEqual(email["attachments"], [])
+
+    def test_protected_runtime_files_and_preflight_are_declared(self) -> None:
+        form = self.contract["form"]
+        group = next(group for group in form["groups"] if group["id"] == "application_vm")
+        names = {"runtime_oci_identity", "runtime_oci_key"}
+        self.assertEqual({item["name"] for item in group["items"] if item["kind"] == "file"}, names)
+        self.assertEqual({item["name"] for item in form["files"] if item["required"]}, names)
+        self.assertTrue((ROOT / self.contract["preflight"]["entrypoint"]).is_file())
+        self.assertLessEqual(self.contract["post_apply"]["timeout_seconds"], 3600)
 
     def test_vm_uses_only_a_loopback_tunnel_and_component_ingress(self):
         network = (ROOT / "terraform/b_oci_core_vcn.tf").read_text()

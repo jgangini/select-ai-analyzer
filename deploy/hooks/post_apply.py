@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -22,6 +23,10 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from oci.core.models import CaptureConsoleHistoryDetails, CreateInstanceConsoleConnectionDetails
 
 INBOX = "/home/opc/ctn-bootstrap"
+BOOT_TIMEOUT_SECONDS = 1350
+BOOTSTRAP_TIMEOUT_SECONDS = 1620
+# Leave time before the worker's 3600-second limit for pinned SFTP and OCI cleanup.
+HOOK_WORK_TIMEOUT_SECONDS = 3520
 HOST_MARKER = re.compile(rb"(?m)^CTN_ANALYZER_HOST_KEY ([A-Za-z0-9+/=]{40,4096})[ \t\r]*$")
 SECRET_FIELDS = {
     "ADB_ADMIN_PASSWORD": "autonomous_database_admin_password",
@@ -98,7 +103,7 @@ def host_pins(history):
     return pins
 
 
-def authenticated_host_pins(client, compartment, instance_id, client_public_key, boot_timeout=2400):
+def authenticated_host_pins(client, compartment, instance_id, client_public_key, boot_timeout=BOOT_TIMEOUT_SECONDS):
     connections = oci.pagination.list_call_get_all_results(
         client.list_instance_console_connections, compartment, instance_id=instance_id
     ).data
@@ -132,16 +137,18 @@ def authenticated_host_pins(client, compartment, instance_id, client_public_key,
                 client.delete_instance_console_connection(owned_connection)
 
 
-def transfer(host, key_path, pin, name, payload=None):
+def transfer(host, key_path, pin, name, payload=None, *, remove=False):
     command = [
         "curl", "--disable", "--silent", "--show-error", "--noproxy", "*", "--proto", "=sftp", "--connect-timeout", "10",
         "--max-time", "30", "--user", "opc:", "--key", str(key_path), "--hostpubsha256", pin,
     ]
     if payload is not None:
         command += [
-            "--upload-file", "-", "--quote", f"-chmod 0600 {INBOX}/payload.part",
-            "--quote", f"-rename {INBOX}/payload.part {INBOX}/payload.json",
+            "--create-file-mode", "0600", "--upload-file", "-",
+            "--quote", f"-rename {INBOX}/{name} {INBOX}/payload.json",
         ]
+    if remove:
+        command += ["--quote", f"*rm {INBOX}/{name}"]
     command.append(f"sftp://{host}{INBOX}/{name}")
     return subprocess.run(command, input=payload, capture_output=True, timeout=35, check=False)
 
@@ -171,10 +178,16 @@ def provision(host, key_path, pins, payload):
         return
     if existing == "failed":
         raise BootstrapError("VM setup already failed; inspect its select-ai-analyzer-bootstrap journal.")
-    result = transfer(host, key_path, pin, "payload.part", payload)
-    if result.returncode:
-        raise BootstrapError("Verified SFTP could not deliver the private application setup payload.")
-    deadline = time.monotonic() + 1200
+    partial = f"incoming/payload-{secrets.token_hex(16)}.part"
+    try:
+        if transfer(host, key_path, pin, partial, payload).returncode:
+            raise BootstrapError("Verified SFTP could not deliver the private application setup payload.")
+    except BaseException:
+        # The VM also expires abandoned staging files if the connection cannot be restored.
+        with suppress(OSError, subprocess.SubprocessError):
+            transfer(host, key_path, pin, partial, remove=True)
+        raise
+    deadline = time.monotonic() + BOOTSTRAP_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
         receipt = transfer(host, key_path, pin, "status.json")
         state = status(receipt)
@@ -287,8 +300,13 @@ def run(environment):
     wallet = private_bytes(environment["DEPLOY_STUDIO_ADB_WALLET"], 1024 * 1024)
     config["region"] = context["region"]
     payload = bootstrap_payload(context, private_inputs, identity, runtime_key, wallet)
-    instance_id, host, client_key, public_key = deployment_vm(oci.resource_manager.ResourceManagerClient(config), context)
-    pins = authenticated_host_pins(oci.core.ComputeClient(config), context["compartment"]["id"], instance_id, public_key)
+    client_options = {"timeout": (5, 10), "retry_strategy": oci.retry.NoneRetryStrategy()}
+    instance_id, host, client_key, public_key = deployment_vm(
+        oci.resource_manager.ResourceManagerClient(config, **client_options), context,
+    )
+    pins = authenticated_host_pins(
+        oci.core.ComputeClient(config, **client_options), context["compartment"]["id"], instance_id, public_key,
+    )
     with tempfile.TemporaryDirectory(prefix="analyzer-sftp-") as directory:
         client_key_path = Path(directory) / "identity.pem"
         client_key_path.write_text(client_key, encoding="ascii")
@@ -297,18 +315,22 @@ def run(environment):
     return selected_demo_schemas(context["inputs"])
 
 
+def preflight():
+    try:
+        load_identities(os.environ)
+    except BootstrapError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except (OSError, KeyError, ValueError, oci.exceptions.InvalidConfig):
+        print("The protected bootstrap identities could not be read.", file=sys.stderr)
+        return 1
+    print("Protected operator and runtime identity inputs validated.")
+    return 0
+
+
 def main():
     if sys.argv[1:] == ["--preflight"]:
-        try:
-            load_identities(os.environ)
-        except BootstrapError as exc:
-            print(str(exc), file=sys.stderr)
-            return 1
-        except (OSError, KeyError, ValueError, oci.exceptions.InvalidConfig):
-            print("The protected bootstrap identities could not be read.", file=sys.stderr)
-            return 1
-        print("Protected operator and runtime identity inputs validated.")
-        return 0
+        return preflight()
     output = Path(os.environ["DEPLOY_STUDIO_OUTPUT"])
     try:
         demos = run(os.environ)
@@ -325,5 +347,14 @@ def main():
     return exit_code
 
 
+def abort(signum, _frame):
+    if signum == signal.SIGALRM:
+        raise BootstrapError("The application bootstrap exceeded its execution deadline.")
+    raise BootstrapError("The application bootstrap was interrupted.")
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, abort)
+    signal.signal(signal.SIGALRM, abort)
+    signal.alarm(HOOK_WORK_TIMEOUT_SECONDS)
     raise SystemExit(main())

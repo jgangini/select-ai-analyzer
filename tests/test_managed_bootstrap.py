@@ -17,6 +17,13 @@ import os
 import sys
 
 args = sys.argv[1:]
+if args[0] != "docker":
+    os.execvp(args[0], args)
+if args[1] in {"stop", "start"}:
+    from pathlib import Path
+    with (Path(os.environ["TEST_RUNTIME"]).parent / "container-actions").open("a") as actions:
+        print(args[1], file=actions)
+    sys.exit(0)
 assert args[:4] == ["docker", "exec", "-i", "select-ai-analyzer"]
 body = sys.stdin.read()
 if args[4] == "python":
@@ -35,7 +42,16 @@ assert args[4] == "curl" and args[5] == "--disable"
 path = args[-1].removeprefix("http://127.0.0.1:8012/api")
 if path == "/auth/login":
     assert json.loads(body) == {"username": "viewer", "password": "synthetic-login"}
+    if "ABORT_BOOTSTRAP" in os.environ:
+        import signal
+        os.kill(int(os.environ["BOOTSTRAP_PID"]), signal.SIGTERM)
     result = {"access_token": "synthetic-token"} if "FAIL_LOGIN" not in os.environ else {}
+elif path == "/setup/save-db-runtime":
+    from pathlib import Path
+    runtime_config = Path(os.environ["TEST_RUNTIME"]) / "data/runtime/db_connection.json"
+    runtime_config.parent.mkdir(mode=0o700)
+    runtime_config.write_text(body)
+    result = {}
 elif path == "/setup/test-oci":
     assert json.loads(body)["user"] == "ocid1.user.oc1..runtime"
     assert json.loads(body)["key_file"] == "/app/apps/backend/keys/key.pem"
@@ -60,7 +76,7 @@ class ViewerStartupTests(unittest.TestCase):
             cidr = "198.51.100.10/32"
             key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIG4ObRwE0Fz+Iojxt+RCQkXGwJcWK6l5Qb3eRTDI+qJK"
             revision = "0" * 40
-            for folder in ("etc/ssh", "etc/systemd/system", "home/opc", "dev"):
+            for folder in ("etc/ssh", "etc/systemd/system", "etc/tmpfiles.d", "home/opc", "dev"):
                 (root / folder).mkdir(parents=True)
             console = root / "dev/ttyS0"
             stub = root / "probe"
@@ -128,11 +144,38 @@ class ManagedBootstrapTests(unittest.TestCase):
     def test_health_and_http_success_without_a_token_fail(self):
         self.check_bootstrap(fail_login=True)
 
-    def check_bootstrap(self, *, fail_login):
+    def test_failed_login_restores_previous_runtime_files_and_modes(self):
+        self.check_bootstrap(fail_login=True, previous_runtime=True)
+
+    def test_abort_restores_previous_runtime_files_and_modes(self):
+        self.check_bootstrap(fail_login=False, previous_runtime=True, abort=True)
+
+    def test_completed_installation_is_preserved_without_rerunning_setup(self):
+        self.check_bootstrap(fail_login=False, previous_runtime=True, completed=True)
+
+    def check_bootstrap(self, *, fail_login, previous_runtime=False, abort=False, completed=False):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             inbox, runtime, staging = (root / name for name in ("inbox", "runtime", "local"))
             inbox.mkdir(mode=0o700)
+            (runtime / "keys").mkdir(mode=0o700, parents=True)
+            (runtime / "wallet").mkdir(mode=0o700)
+            (runtime / "data").mkdir(mode=0o700)
+            (runtime / "logs").mkdir(mode=0o700)
+            if previous_runtime:
+                for relative in ("keys/key.pem", "wallet/tnsnames.ora", "wallet/other.ora", "data/state"):
+                    path = runtime / relative
+                    path.write_text("previous synthetic file")
+                    path.chmod(0o400)
+            def runtime_snapshot():
+                return {
+                    path.relative_to(runtime): (path.stat().st_mode & 0o777, path.read_bytes() if path.is_file() else None)
+                    for path in runtime.rglob("*")
+                }
+            before = runtime_snapshot()
+            if completed:
+                staging.mkdir()
+                (staging / "select-ai-analyzer-setup.done").touch()
             wallet = io.BytesIO()
             with zipfile.ZipFile(wallet, "w") as archive:
                 archive.writestr("tnsnames.ora", "synthetic wallet fixture")
@@ -164,22 +207,44 @@ class ManagedBootstrapTests(unittest.TestCase):
                 .replace('sudo mkdir', 'mkdir').replace('sudo rm', 'rm').replace('sudo touch', 'touch')
             )
             script = "\n".join(line for line in script.splitlines() if "chown " not in line)
-            environment = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}"}
+            script = "export BOOTSTRAP_PID=$$\n" + script
+            environment = {**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "TEST_RUNTIME": str(runtime)}
             if fail_login:
                 environment["FAIL_LOGIN"] = "1"
+            if abort:
+                environment["ABORT_BOOTSTRAP"] = "1"
             result = subprocess.run(["bash"], input=script, text=True, capture_output=True, env=environment, timeout=30)
-            self.assertEqual(result.returncode, int(fail_login), result.stderr)
+            self.assertEqual(result.returncode, 143 if abort else int(fail_login), result.stderr)
             self.assertFalse(payload_path.exists())
             status = json.loads((inbox / "status.json").read_text())
-            self.assertEqual(status, {"state": "failed" if fail_login else "succeeded"})
-            self.assertEqual((staging / "select-ai-analyzer-setup.done").exists(), not fail_login)
-            for path in (runtime / "keys/key.pem", runtime / "wallet/tnsnames.ora", inbox / "status.json"):
-                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
-            for secret in ("synthetic-db-admin", "synthetic-token", "synthetic-runtime-key", "synthetic-login"):
-                self.assertNotIn(secret, result.stdout + result.stderr)
-            if fail_login:
-                self.assertIn("login did not return an access token", result.stderr)
+            failed = fail_login or abort
+            self.assertEqual(status, {"state": "failed" if failed else "succeeded"})
+            self.assertEqual((staging / "select-ai-analyzer-setup.done").exists(), not failed)
+            self.assertEqual((inbox / "status.json").stat().st_mode & 0o777, 0o600)
+            self.assertEqual(inbox.stat().st_mode & 0o777, 0o700)
+            evidence = result.stdout + result.stderr + "".join(p.read_text() for p in inbox.iterdir())
+            for secret in ("synthetic-db-admin", "synthetic-token", "synthetic-runtime-key", "synthetic-login",
+                           "synthetic wallet fixture", "synthetic-wallet-pass", "synthetic-agent"):
+                self.assertNotIn(secret, evidence)
+            if failed:
+                if fail_login:
+                    self.assertIn("login did not return an access token", result.stderr)
+                self.assertEqual(runtime_snapshot(), before)
+                self.assertEqual({p.name for p in inbox.iterdir()}, {"status.json"})
+                self.assertEqual((root / "container-actions").read_text().splitlines(), ["stop", "start"])
+            elif completed:
+                self.assertEqual(runtime_snapshot(), before)
+                self.assertEqual({p.name for p in inbox.iterdir()}, {"status.json"})
+                self.assertFalse((root / "container-actions").exists())
             else:
+                for path in (runtime / "keys/key.pem", runtime / "wallet/tnsnames.ora"):
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                for path in (runtime / "keys", runtime / "wallet"):
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(set(runtime_snapshot()) - set(before), {
+                    Path("keys/key.pem"), Path("wallet/tnsnames.ora"), Path("data/runtime"),
+                    Path("data/runtime/db_connection.json"),
+                })
                 summary = json.loads((inbox / "automation-summary.json").read_text())
                 self.assertTrue(summary["login_verified"])
                 self.assertEqual(summary["verified_demo_queries"], ["SH_DEMO"])

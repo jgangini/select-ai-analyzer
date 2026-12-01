@@ -119,7 +119,24 @@ INFO
 
 chown opc:opc /home/opc/startup_info.txt
 
-install -d -m 0700 -o opc -g opc /home/opc/ctn-bootstrap
+install -d -m 0700 -o opc -g opc /home/opc/ctn-bootstrap /home/opc/ctn-bootstrap/incoming
+cat >/etc/tmpfiles.d/select-ai-analyzer.conf <<'TMPFILES'
+e /home/opc/ctn-bootstrap/incoming 0700 opc opc 5min
+TMPFILES
+cat >/etc/systemd/system/select-ai-analyzer-inbox-cleanup.service <<'UNIT'
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemd-tmpfiles --clean /etc/tmpfiles.d/select-ai-analyzer.conf
+UNIT
+cat >/etc/systemd/system/select-ai-analyzer-inbox-cleanup.timer <<'UNIT'
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
 cat >/etc/systemd/system/select-ai-analyzer-bootstrap.service <<'UNIT'
 [Unit]
 Description=Configure Select AI Analyzer
@@ -132,7 +149,8 @@ User=opc
 Group=opc
 UMask=0077
 ExecStart=/bin/bash /opt/cloudtechnext/select-ai-analyzer/terraform/templatefile/configure_app.sh
-TimeoutStartSec=30min
+TimeoutStartSec=25min
+TimeoutStopSec=1min
 UNIT
 cat >/etc/systemd/system/select-ai-analyzer-bootstrap.path <<'UNIT'
 [Unit]
@@ -146,7 +164,7 @@ Unit=select-ai-analyzer-bootstrap.service
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
-systemctl enable --now select-ai-analyzer-bootstrap.path
+systemctl enable --now select-ai-analyzer-bootstrap.path select-ai-analyzer-inbox-cleanup.timer
 
 # The hook reads these public keys from OCI's authenticated serial console.
 host_keys=$(sshd -T | awk '$1 == "hostkey" {print $2}')
