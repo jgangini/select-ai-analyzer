@@ -3,10 +3,12 @@ set -euo pipefail
 
 APP_NAME="select-ai-analyzer"
 SOURCE_REPO_URL="${source_repo_url}"
-SOURCE_REF="${source_ref}"
+VIEWER_SSH_PUBLIC_KEY="${viewer_ssh_public_key}"
+EXECUTOR_SSH_CIDR="${executor_ssh_cidr}"
+VIEWER_SSH_CIDR="${viewer_ssh_cidr}"
 SOURCE_COMMIT_SHA="${source_commit_sha}"
 SOURCE_DIR="/opt/cloudtechnext/select-ai-analyzer"
-RUNTIME_DIR="/opt/cloudtechnext/select-ai-analyzer/runtime"
+RUNTIME_DIR="/opt/cloudtechnext/select-ai-analyzer-runtime"
 LOCAL_IMAGE="select-ai-analyzer:cloudtechnext"
 
 retry() {
@@ -30,13 +32,6 @@ retry() {
   done
 }
 
-use_reachable_base_images() {
-  sed -i \
-    -e 's#^FROM node:#FROM public.ecr.aws/docker/library/node:#' \
-    -e 's#^FROM python:#FROM public.ecr.aws/docker/library/python:#' \
-    "$SOURCE_DIR/Dockerfile"
-}
-
 dnf -y makecache
 dnf -y install dnf-plugins-core firewalld curl git
 dnf config-manager --add-repo https://download.docker.com/linux/centos/docker-ce.repo
@@ -45,44 +40,62 @@ dnf -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker
 systemctl enable --now docker
 usermod -aG docker opc
 systemctl enable --now firewalld
-firewall-cmd --add-service=http --permanent
-firewall-cmd --add-service=ssh --permanent
+for service in ssh http https; do
+  if firewall-cmd --permanent --query-service="$service" >/dev/null; then
+    firewall-cmd --permanent --remove-service="$service"
+  fi
+done
+for source in "$EXECUTOR_SSH_CIDR" "$VIEWER_SSH_CIDR"; do
+  firewall-cmd --permanent --add-rich-rule="rule family=ipv4 source address=$source service name=ssh accept"
+done
 firewall-cmd --reload
 
-rm -rf "$SOURCE_DIR"
-mkdir -p "$(dirname "$SOURCE_DIR")"
-if [ -n "$SOURCE_COMMIT_SHA" ]; then
-  git init --quiet "$SOURCE_DIR"
-  git -C "$SOURCE_DIR" remote add origin "$SOURCE_REPO_URL"
-  retry 3 git -C "$SOURCE_DIR" fetch --depth=1 origin "$SOURCE_COMMIT_SHA"
-  git -C "$SOURCE_DIR" checkout --detach FETCH_HEAD
-  test "$(git -C "$SOURCE_DIR" rev-parse HEAD)" = "$SOURCE_COMMIT_SHA"
-else
-  retry 3 git clone --depth=1 --branch "$SOURCE_REF" "$SOURCE_REPO_URL" "$SOURCE_DIR"
-fi
-use_reachable_base_images
-mkdir -p "$RUNTIME_DIR/data" "$RUNTIME_DIR/wallet" "$RUNTIME_DIR/keys" "$RUNTIME_DIR/logs"
-chown -R opc:opc "$RUNTIME_DIR"
+useradd --create-home --shell /bin/bash analyzer-view
+install -d -m 0700 -o analyzer-view -g analyzer-view /home/analyzer-view/.ssh
+printf 'from="%s",restrict,port-forwarding %s\n' "$VIEWER_SSH_CIDR" "$VIEWER_SSH_PUBLIC_KEY" >/home/analyzer-view/.ssh/authorized_keys
+chown analyzer-view:analyzer-view /home/analyzer-view/.ssh/authorized_keys
+chmod 0600 /home/analyzer-view/.ssh/authorized_keys
+restorecon -RF /home/analyzer-view/.ssh
+# Place the Match block last so it cannot affect global configuration.
+cat >>/etc/ssh/sshd_config <<'SSHD'
+Match User analyzer-view
+    AuthenticationMethods publickey
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:8080
+    ForceCommand /bin/false
+SSHD
+sshd -t
+systemctl reload sshd
 
-retry 5 docker build -t "$LOCAL_IMAGE" "$SOURCE_DIR"
+mkdir -p "$(dirname "$SOURCE_DIR")"
+git init --quiet "$SOURCE_DIR"
+git -C "$SOURCE_DIR" remote add origin "$SOURCE_REPO_URL"
+retry 3 git -C "$SOURCE_DIR" fetch --depth=1 origin "$SOURCE_COMMIT_SHA"
+git -C "$SOURCE_DIR" checkout --detach FETCH_HEAD
+test "$(git -C "$SOURCE_DIR" rev-parse HEAD)" = "$SOURCE_COMMIT_SHA"
+install -d -m 0700 -o opc -g opc "$RUNTIME_DIR" \
+  "$RUNTIME_DIR/data" "$RUNTIME_DIR/wallet" "$RUNTIME_DIR/keys" "$RUNTIME_DIR/logs"
+
+retry 3 bash "$SOURCE_DIR/scripts/build_deploy_image.sh" "$SOURCE_COMMIT_SHA" "$LOCAL_IMAGE"
 docker rm -f "$APP_NAME" >/dev/null 2>&1 || true
 docker run -d \
+  --platform linux/amd64 \
   --name "$APP_NAME" \
   --restart unless-stopped \
   -e ANALYZER_MANAGED_SETUP=1 \
-  -p 80:80 \
-  -v "$RUNTIME_DIR/data:/app/apps/backend/data" \
-  -v "$RUNTIME_DIR/wallet:/app/apps/backend/wallet" \
-  -v "$RUNTIME_DIR/keys:/app/apps/backend/keys" \
-  -v "$RUNTIME_DIR/logs:/app/apps/backend/logs" \
+  -e TRACE=0 \
+  -p 127.0.0.1:8080:80 \
+  -v "$RUNTIME_DIR/data:/app/apps/backend/data:Z" \
+  -v "$RUNTIME_DIR/wallet:/app/apps/backend/wallet:Z" \
+  -v "$RUNTIME_DIR/keys:/app/apps/backend/keys:Z" \
+  -v "$RUNTIME_DIR/logs:/app/apps/backend/logs:Z" \
   "$LOCAL_IMAGE"
 
 for attempt in $(seq 1 60); do
-  if curl --fail --silent http://127.0.0.1/api/health >/dev/null; then
+  if curl --fail --silent http://127.0.0.1:8080/api/health >/dev/null; then
     break
   fi
   if [ "$attempt" -eq 60 ]; then
-    docker logs "$APP_NAME" >/home/opc/select-ai-analyzer-container.log 2>&1 || true
     exit 1
   fi
   sleep 5
@@ -91,13 +104,12 @@ done
 cat >/home/opc/startup_info.txt <<'INFO'
 Select AI Analyzer container is responding. Application setup is pending.
 
-Application URL: http://[PUBLIC-IP]
-SSH user: opc
+Application: http://127.0.0.1:8080 through the viewer SSH tunnel.
 Container: select-ai-analyzer
 Source: https://github.com/jgangini/select-ai-analyzer
 
 Setup flow: waiting for CloudTechNext automation to configure APP_AGENT, wallet, Object Storage, Generative AI and SQL installation.
-Persistent runtime: /opt/cloudtechnext/select-ai-analyzer/runtime
+Persistent runtime: /opt/cloudtechnext/select-ai-analyzer-runtime
 
 Useful commands:
   docker ps
@@ -107,12 +119,31 @@ INFO
 
 chown opc:opc /home/opc/startup_info.txt
 
-install -d -m 0700 -o opc -g opc /home/opc/ctn-bootstrap
+install -d -m 0700 -o opc -g opc /home/opc/ctn-bootstrap /home/opc/ctn-bootstrap/incoming
+cat >/etc/tmpfiles.d/select-ai-analyzer.conf <<'TMPFILES'
+e /home/opc/ctn-bootstrap/incoming 0700 opc opc 5min
+TMPFILES
+cat >/etc/systemd/system/select-ai-analyzer-inbox-cleanup.service <<'UNIT'
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/systemd-tmpfiles --clean /etc/tmpfiles.d/select-ai-analyzer.conf
+UNIT
+cat >/etc/systemd/system/select-ai-analyzer-inbox-cleanup.timer <<'UNIT'
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
+UNIT
 cat >/etc/systemd/system/select-ai-analyzer-bootstrap.service <<'UNIT'
 [Unit]
 Description=Configure Select AI Analyzer
 Requires=docker.service
 After=docker.service
+StartLimitIntervalSec=60s
+StartLimitBurst=4
 
 [Service]
 Type=oneshot
@@ -120,7 +151,10 @@ User=opc
 Group=opc
 UMask=0077
 ExecStart=/bin/bash /opt/cloudtechnext/select-ai-analyzer/terraform/templatefile/configure_app.sh
-TimeoutStartSec=30min
+RestartForceExitStatus=75
+RestartSec=5s
+TimeoutStartSec=25min
+TimeoutStopSec=1min
 UNIT
 cat >/etc/systemd/system/select-ai-analyzer-bootstrap.path <<'UNIT'
 [Unit]
@@ -134,7 +168,7 @@ Unit=select-ai-analyzer-bootstrap.service
 WantedBy=multi-user.target
 UNIT
 systemctl daemon-reload
-systemctl enable --now select-ai-analyzer-bootstrap.path
+systemctl enable --now select-ai-analyzer-bootstrap.path select-ai-analyzer-inbox-cleanup.timer
 
 # The hook reads these public keys from OCI's authenticated serial console.
 host_keys=$(sshd -T | awk '$1 == "hostkey" {print $2}')

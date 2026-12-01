@@ -62,3 +62,7 @@ RUN_LOG.md
 /.archify/
 .sentrux/
 /graphify-out/
+
+# Keep local Terraform inputs out of Git.
+*.tfvars
+*.tfvars.json

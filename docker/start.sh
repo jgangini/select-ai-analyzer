@@ -12,6 +12,7 @@ if [[ -f /app/apps/backend/.env.example && ! -f /app/apps/backend/.env ]]; then
 fi
 
 if [[ "${ANALYZER_MANAGED_SETUP:-0}" == "1" ]]; then
+  umask 077
   mkdir -p /etc/nginx/analyzer-managed-setup.d
   cat >/etc/nginx/analyzer-managed-setup.d/setup.conf <<'NGINX'
 location = /api/setup/check {

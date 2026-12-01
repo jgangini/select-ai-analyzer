@@ -25,17 +25,21 @@ resource "oci_core_security_list" "vcn_security_list" {
   display_name   = "allow-select-ai-analyzer"
 
   dynamic "ingress_security_rules" {
-    for_each = var._oci_vcn.ingress_tcp_ports
+    for_each = {
+      executor = var.executor_ssh_cidr
+      viewer   = var.viewer_ssh_cidr
+    }
     content {
-      protocol = "6"
-      source   = "0.0.0.0/0"
+      protocol  = "6"
+      source    = ingress_security_rules.value
+      stateless = false
 
       tcp_options {
-        min = ingress_security_rules.value
-        max = ingress_security_rules.value
+        min = 22
+        max = 22
       }
 
-      description = "Allow TCP port ${ingress_security_rules.value}"
+      description = "SSH for ${ingress_security_rules.key}"
     }
   }
 

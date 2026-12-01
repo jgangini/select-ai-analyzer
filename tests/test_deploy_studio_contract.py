@@ -30,11 +30,11 @@ class DeployStudioContractTests(unittest.TestCase):
         self.assertTrue(all(field.get("secret") is True for field in password_fields))
         self.assertEqual(
             self.contract["form"]["email_access_fields"],
-            ["application_username", "autonomous_database_developer_password"],
+            ["application_username"],
         )
         schema_field = next(field for field in self.contract["form"]["fields"] if field["name"] == "select_ai_grant_schemas")
         self.assertTrue(schema_field["multiple"])
-        self.assertEqual(schema_field["default"], "SH_DEMO,FLEXCUBE_DEMO")
+        self.assertEqual(schema_field["default"], "SH_DEMO")
         self.assertEqual(schema_field["group"], "application_vm")
         self.assertEqual(schema_field["span"], 1)
         field_names = [field["name"] for field in self.contract["form"]["fields"]]
@@ -87,22 +87,92 @@ class DeployStudioContractTests(unittest.TestCase):
         self.assertIn("CTN_ANALYZER_HOST_KEY", userdata)
         self.assertIn("payload.json", userdata)
         self.assertLess(bootstrap.index('"/auth/login"'), bootstrap.index("/app/scripts/check_deployed_demos.py"))
-        self.assertLess(bootstrap.index("/app/scripts/check_deployed_demos.py"), bootstrap.index("sudo touch /var/local/select-ai-analyzer-setup.done"))
+        self.assertLess(bootstrap.index("/app/scripts/check_deployed_demos.py"), bootstrap.index('sudo touch "$SETUP_DONE"'))
         self.assertIn("if selected_demos:", bootstrap)
         self.assertIn("if demo_check.returncode:", bootstrap)
+
+    def test_viewer_fields_are_required_in_both_database_modes(self) -> None:
+        form = self.contract["form"]
+        fields = {field["name"]: field for field in form["fields"]}
+        vm_group = next(group for group in form["groups"] if group["id"] == "application_vm")
+        order = [item["name"] for item in vm_group["items"]]
+        cidr_index = order.index("viewer_ssh_cidr")
+        self.assertEqual(order[cidr_index:cidr_index + 2], ["viewer_ssh_cidr", "viewer_ssh_public_key"])
+        for name, label in [
+            ("viewer_ssh_cidr", "Viewer SSH IPv4 CIDR"),
+            ("viewer_ssh_public_key", "Viewer Ed25519 public key (without comment)"),
+        ]:
+            with self.subTest(field=name):
+                field = fields[name]
+                self.assertEqual(field["label"], label)
+                self.assertTrue(field["required"])
+                self.assertNotIn("default", field)
+                self.assertNotIn("visible_when", field)
 
     def test_email_links_the_vm_without_sending_database_passwords(self) -> None:
         email = self.contract["email"]
         self.assertEqual([service["title"] for service in email["services"]], ["Autonomous Database", "Application VM"])
         rows = [field for service in email["services"] for field in service["fields"]]
-        self.assertEqual({field["input"] for field in rows if "input" in field}, {"application_username", "autonomous_database_developer_password"})
-        self.assertIn({"label": "Access URL", "output": "application_url", "link": True}, rows)
-        self.assertNotIn("connection-summary.txt", email["attachments"])
+        self.assertEqual({field["input"] for field in rows if "input" in field}, {"application_username"})
+        self.assertEqual(
+            {field["output"] for field in email["services"][1]["fields"] if "output" in field},
+            {"ssh_host", "ssh_user", "application_url"},
+        )
+        self.assertIn({"label": "Local tunnel URL", "output": "application_url"}, rows)
+        self.assertEqual(email["attachments"], [])
+
+    def test_protected_runtime_files_and_preflight_are_declared(self) -> None:
+        form = self.contract["form"]
+        group = next(group for group in form["groups"] if group["id"] == "application_vm")
+        names = {"runtime_oci_identity", "runtime_oci_key"}
+        self.assertEqual({item["name"] for item in group["items"] if item["kind"] == "file"}, names)
+        self.assertEqual(
+            {item["name"]: item.get("environment") for item in form["files"] if item["required"]},
+            {
+                "runtime_oci_identity": "DEPLOY_STUDIO_RUNTIME_OCI_IDENTITY",
+                "runtime_oci_key": "DEPLOY_STUDIO_RUNTIME_OCI_KEY",
+            },
+        )
+        self.assertTrue((ROOT / self.contract["preflight"]["entrypoint"]).is_file())
+        self.assertLessEqual(self.contract["post_apply"]["timeout_seconds"], 3600)
+
+    def test_cidr_patterns_fit_the_worker_limit(self) -> None:
+        for field in self.contract["form"]["fields"]:
+            if field["name"] in {"executor_ssh_cidr", "viewer_ssh_cidr"}:
+                with self.subTest(field=field["name"]):
+                    self.assertLessEqual(len(field["pattern"]), 256)
+
+    def test_vm_uses_only_a_loopback_tunnel_and_component_ingress(self):
+        network = (ROOT / "terraform/b_oci_core_vcn.tf").read_text()
+        instance = (ROOT / "terraform/c_oci_core_instance.tf").read_text()
+        startup = (ROOT / "terraform/templatefile/user_data.sh").read_text()
+        self.assertIn("-p 127.0.0.1:8080:80", startup)
+        self.assertNotIn("--add-service=http", startup)
+        self.assertIn("var.executor_ssh_cidr", network)
+        self.assertIn("var.viewer_ssh_cidr", network)
+        self.assertIn("AllowTcpForwarding local", startup)
+        self.assertIn("PermitOpen 127.0.0.1:8080", startup)
+        self.assertNotIn('provisioner "remote-exec"', instance)
+        self.assertIn("ssh_host", self.contract["outputs"])
+
+    def test_source_build_is_immutable(self):
+        dockerfile = (ROOT / "Dockerfile").read_text()
+        bases = [line.split()[1] for line in dockerfile.splitlines() if line.startswith("FROM ")]
+        self.assertEqual(len(bases), 3)
+        for image in bases:
+            self.assertRegex(image, r"^public[.]ecr[.]aws/.+@sha256:[a-f0-9]{64}$")
+        startup = (ROOT / "terraform/templatefile/user_data.sh").read_text()
+        self.assertIn("--platform linux/amd64", startup)
+        build = (ROOT / "scripts/build_deploy_image.sh").read_text()
+        self.assertIn("build_deploy_image.sh", startup)
+        self.assertIn("org.opencontainers.image.revision", build)
+        self.assertNotIn("git clone", startup)
+        self.assertNotIn("sed -i", startup)
 
     def test_declares_all_deploy_studio_artifacts(self) -> None:
         self.assertEqual(
             set(self.contract["artifacts"]),
-            {"adb_wallet.zip", "ssh-private-key.pem"},
+            set(),
         )
 
 

@@ -117,6 +117,18 @@
         "items": [
           {
             "kind": "field",
+            "name": "executor_ssh_cidr"
+          },
+          {
+            "kind": "field",
+            "name": "viewer_ssh_cidr"
+          },
+          {
+            "kind": "field",
+            "name": "viewer_ssh_public_key"
+          },
+          {
+            "kind": "field",
             "name": "application_username"
           },
           {
@@ -126,6 +138,14 @@
           {
             "kind": "field",
             "name": "select_ai_grant_schemas"
+          },
+          {
+            "kind": "file",
+            "name": "runtime_oci_identity"
+          },
+          {
+            "kind": "file",
+            "name": "runtime_oci_key"
           }
         ]
       }
@@ -254,7 +274,7 @@
         "label": "Schemas exposed to Select AI",
         "type": "select",
         "required": true,
-        "default": "SH_DEMO,FLEXCUBE_DEMO",
+        "default": "SH_DEMO",
         "multiple": true,
         "group": "application_vm",
         "visible_when": {
@@ -272,11 +292,56 @@
             "label": "Core Banking (FLEXCUBE_DEMO)"
           }
         ]
+      },
+      {
+        "name": "executor_ssh_cidr",
+        "label": "Deploy Studio executor SSH IPv4 CIDR",
+        "type": "text",
+        "required": true,
+        "pattern": "(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:0\\x2f24|(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\x2f(?:2[5-9]|3[0-2]))",
+        "group": "application_vm"
+      },
+      {
+        "name": "viewer_ssh_cidr",
+        "label": "Viewer SSH IPv4 CIDR",
+        "type": "text",
+        "required": true,
+        "pattern": "(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.){3}(?:0\\x2f24|(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\x2f(?:2[5-9]|3[0-2]))",
+        "group": "application_vm"
+      },
+      {
+        "name": "viewer_ssh_public_key",
+        "label": "Viewer Ed25519 public key (without comment)",
+        "type": "text",
+        "required": true,
+        "pattern": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+\\x2f]{43}",
+        "group": "application_vm"
+      }
+    ],
+    "files": [
+      {
+        "name": "runtime_oci_identity",
+        "label": "Runtime OCI identity JSON",
+        "accept": [
+          ".json"
+        ],
+        "max_bytes": 8192,
+        "required": true,
+        "environment": "DEPLOY_STUDIO_RUNTIME_OCI_IDENTITY"
+      },
+      {
+        "name": "runtime_oci_key",
+        "label": "Runtime OCI signing key",
+        "accept": [
+          ".pem"
+        ],
+        "max_bytes": 16384,
+        "required": true,
+        "environment": "DEPLOY_STUDIO_RUNTIME_OCI_KEY"
       }
     ],
     "email_access_fields": [
-      "application_username",
-      "autonomous_database_developer_password"
+      "application_username"
     ]
   },
   "presentation": {
@@ -341,16 +406,14 @@
   "outputs": [
     "application_url",
     "ssh_user",
+    "ssh_host",
     "adb_db_name",
     "autonomous_database_id",
     "bucket_name",
     "instance_id",
     "objectstorage_namespace"
   ],
-  "artifacts": [
-    "adb_wallet.zip",
-    "ssh-private-key.pem"
-  ],
+  "artifacts": [],
   "email": {
     "services": [
       {
@@ -366,31 +429,33 @@
         "title": "Application VM",
         "fields": [
           {
-            "label": "Access URL",
-            "output": "application_url",
-            "link": true
+            "label": "SSH host",
+            "output": "ssh_host"
+          },
+          {
+            "label": "SSH tunnel user",
+            "output": "ssh_user"
+          },
+          {
+            "label": "Local tunnel URL",
+            "output": "application_url"
           },
           {
             "label": "User",
             "input": "application_username"
-          },
-          {
-            "label": "Password",
-            "input": "autonomous_database_developer_password"
           }
         ]
       }
     ],
-    "attachments": [
-      "adb_wallet.zip",
-      "ssh-private-key.pem",
-      "deployment.log",
-      "resource-manager-terraform-source.zip"
-    ]
+    "attachments": []
+  },
+  "preflight": {
+    "entrypoint": "deploy/hooks/preflight.py",
+    "timeout_seconds": 60
   },
   "post_apply": {
     "entrypoint": "deploy/hooks/post_apply.py",
-    "timeout_seconds": 1500,
+    "timeout_seconds": 3600,
     "requires_oci_credentials": true,
     "secret_inputs": [
       "autonomous_database_admin_password",

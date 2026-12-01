@@ -1,4 +1,4 @@
-FROM node:22-bookworm-slim AS frontend-builder
+FROM public.ecr.aws/docker/library/node@sha256:d20a7b8b4184bf74fe77499b5460a3d69e582bc733d50287e40c3fe791764851 AS frontend-builder
 WORKDIR /build/frontend
 
 COPY apps/frontend/package.json apps/frontend/package-lock.json ./
@@ -7,7 +7,7 @@ RUN npm ci
 COPY apps/frontend/ ./
 RUN npm run build
 
-FROM python:3.11-slim-bookworm AS backend-builder
+FROM public.ecr.aws/docker/library/python@sha256:0f6686ddd2ccdb042d2b5b15f1cc6f015b2fdf5dc159fcccd9d4ad9d70904898 AS backend-builder
 WORKDIR /build/backend
 
 ENV PIP_NO_CACHE_DIR=1 \
@@ -21,7 +21,7 @@ RUN apt-get update \
 COPY apps/backend/requirements.txt ./
 RUN pip install --prefix=/install -r requirements.txt
 
-FROM python:3.11-slim-bookworm AS runtime
+FROM public.ecr.aws/docker/library/python@sha256:0f6686ddd2ccdb042d2b5b15f1cc6f015b2fdf5dc159fcccd9d4ad9d70904898 AS runtime
 WORKDIR /app
 
 ENV PYTHONDONTWRITEBYTECODE=1 \

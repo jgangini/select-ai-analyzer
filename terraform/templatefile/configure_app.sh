@@ -2,23 +2,66 @@
 set -euo pipefail
 
 BOOTSTRAP_DIR="/home/opc/ctn-bootstrap"
-RUNTIME_DIR="/opt/cloudtechnext/select-ai-analyzer/runtime"
+RUNTIME_DIR="/opt/cloudtechnext/select-ai-analyzer-runtime"
 WALLET_DIR="$RUNTIME_DIR/wallet"
 KEYS_DIR="$RUNTIME_DIR/keys"
 DATA_DIR="$RUNTIME_DIR/data"
-LOGS_DIR="$RUNTIME_DIR/logs"
 
 umask 077
 PAYLOAD="$BOOTSTRAP_DIR/payload.json"
 STATUS="$BOOTSTRAP_DIR/status.json"
+SETUP_DONE=/var/local/select-ai-analyzer-setup.done
+backup=""
+snapshot_ready=0
+restore_failed=0
 
 finish() {
   local exit_code="$?"
   trap - EXIT
-  rm -f -- "$PAYLOAD"
+  trap '' TERM INT
   local state=failed
-  if [ "$exit_code" -eq 0 ]; then
-    state=succeeded
+  if [ -f "$SETUP_DONE" ]; then
+    # Login and demo checks have committed. Retry only cleanup, including after a service restart.
+    if rm -f -- "$PAYLOAD" && sudo rm -rf -- "$RUNTIME_DIR"/.bootstrap.???????? 2>/dev/null; then
+      state=succeeded
+      exit_code=0
+    else
+      printf 'Verified setup is waiting for private files to be removed.\n' >&2
+      state=cleanup_pending
+      exit_code=75
+    fi
+  else
+    rm -f -- "$PAYLOAD" || exit_code=1
+    # Exit 75 is reserved for cleanup of committed setup.
+    if [ "$exit_code" -eq 0 ] || [ "$exit_code" -eq 75 ]; then
+      exit_code=1
+    fi
+  fi
+  if [ "$state" = failed ] && [ "$snapshot_ready" -eq 1 ]; then
+    # Stop Docker exec processes before restoring the bind-mounted files.
+    if timeout 15s sudo docker stop --time 5 select-ai-analyzer >/dev/null; then
+      local name
+      for name in keys wallet data; do
+        if ! sudo find "$RUNTIME_DIR/$name" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + ||
+           ! sudo cp -a -- "$backup/$name/." "$RUNTIME_DIR/$name/"; then
+          restore_failed=1
+        fi
+      done
+      if [ "$restore_failed" -eq 0 ]; then
+        timeout 15s sudo docker start select-ai-analyzer >/dev/null ||
+          printf 'Application container restart failed.\n' >&2
+      fi
+    else
+      restore_failed=1
+    fi
+    if [ "$restore_failed" -eq 1 ]; then
+      printf 'Application runtime restoration failed.\n' >&2
+    fi
+    rm -f -- "$BOOTSTRAP_DIR/automation-summary.json"
+    sudo rm -f -- "$SETUP_DONE"
+  fi
+  if [ "$state" = failed ] && [ -n "$backup" ] && [ "$restore_failed" -eq 0 ]; then
+    sudo rm -rf -- "$backup" || exit_code=1
   fi
   local status_tmp
   status_tmp=$(mktemp "$BOOTSTRAP_DIR/status.XXXXXXXX")
@@ -29,32 +72,43 @@ finish() {
 trap finish EXIT
 trap 'exit 143' TERM
 trap 'exit 130' INT
+if [ -f "$SETUP_DONE" ]; then
+  exit 0
+fi
 rm -f -- "$STATUS"
 
-sudo mkdir -p "$WALLET_DIR" "$KEYS_DIR" "$DATA_DIR" "$LOGS_DIR"
-sudo chown -R opc:opc "$RUNTIME_DIR"
-chmod 700 "$WALLET_DIR" "$KEYS_DIR"
-sudo rm -f /var/local/select-ai-analyzer-setup.done
+backup=$(mktemp -d "$RUNTIME_DIR/.bootstrap.XXXXXXXX")
+sudo cp -a -- "$KEYS_DIR" "$WALLET_DIR" "$DATA_DIR" "$backup/"
+snapshot_ready=1
 
 python3 - <<'PY'
 import base64
-import configparser
 import io
 import json
 import os
 import re
 import stat
 import subprocess
+import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
 
 bootstrap_dir = Path("/home/opc/ctn-bootstrap")
-runtime_dir = Path("/opt/cloudtechnext/select-ai-analyzer/runtime")
+runtime_dir = Path("/opt/cloudtechnext/select-ai-analyzer-runtime")
 wallet_dir = runtime_dir / "wallet"
 api_base = "http://127.0.0.1:8012/api"
 app_name = "select-ai-analyzer"
 
+def safe_exception(_type, error, _traceback):
+    if isinstance(error, RuntimeError) and type(error) is RuntimeError:
+        print(str(error), file=sys.stderr)
+    else:
+        print("Private bootstrap input or operation failed.", file=sys.stderr)
+
+
+sys.excepthook = safe_exception
 payload_path = bootstrap_dir / "payload.json"
 fd = os.open(payload_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
 with os.fdopen(fd, encoding="utf-8") as stream:
@@ -69,7 +123,7 @@ with os.fdopen(fd, encoding="utf-8") as stream:
     payload_path.unlink()
     payload = json.load(stream)
 
-required_strings = ("config", "key", "wallet_b64", "region", "compartment_id", "namespace", "bucket_name")
+required_strings = ("key", "wallet_b64", "region", "compartment_id", "namespace", "bucket_name")
 if not isinstance(payload, dict) or any(not isinstance(payload.get(field), str) for field in required_strings):
     raise RuntimeError("Bootstrap payload has invalid connection fields")
 secrets = payload.get("inputs")
@@ -80,18 +134,31 @@ required_inputs = (
 if not isinstance(secrets, dict) or any(not isinstance(secrets.get(field), str) for field in required_inputs):
     raise RuntimeError("Bootstrap payload has invalid application inputs")
 
-config = configparser.ConfigParser(interpolation=None)
-config.read_string(payload["config"])
-oci_config = config.defaults()
-runtime_key = runtime_dir / "keys" / "key.pem"
-key_fd = os.open(runtime_key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-with os.fdopen(key_fd, "w", encoding="utf-8") as stream:
-    os.fchmod(stream.fileno(), 0o600)
-    stream.write(payload["key"])
+oci_identity = payload.get("oci_identity")
+if not isinstance(oci_identity, dict) or set(oci_identity) != {"user", "fingerprint", "tenancy"} or any(
+    not isinstance(value, str) or not value for value in oci_identity.values()
+):
+    raise RuntimeError("Bootstrap requires a dedicated runtime OCI identity")
+def install_private(path, content):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        staged_path = Path(stream.name)
+        try:
+            stream.write(content)
+            stream.close()
+            os.replace(staged_path, path)
+        finally:
+            staged_path.unlink(missing_ok=True)
 
 wallet_bytes = base64.b64decode(payload["wallet_b64"], validate=True)
 with zipfile.ZipFile(io.BytesIO(wallet_bytes)) as archive:
-    archive.extractall(wallet_dir)
+    members = archive.infolist()
+    if (not members or sum(member.file_size for member in members) > 16 * 1024 * 1024
+            or len({member.filename for member in members}) != len(members)
+            or any(not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", member.filename) for member in members)):
+        raise RuntimeError("Bootstrap wallet must contain only regular, flat wallet files")
+    install_private(runtime_dir / "keys" / "key.pem", payload["key"].encode("ascii"))
+    for member in members:
+        install_private(wallet_dir / member.filename, archive.read(member))
 
 
 def docker_exec(arguments, body, timeout):
@@ -268,9 +335,9 @@ request_json(
 
 oci_payload = {
     "compartment_id": payload["compartment_id"],
-    "user": oci_config.get("user", ""),
-    "fingerprint": oci_config.get("fingerprint", ""),
-    "tenancy": oci_config.get("tenancy", ""),
+    "user": oci_identity["user"],
+    "fingerprint": oci_identity["fingerprint"],
+    "tenancy": oci_identity["tenancy"],
     "region": payload["region"],
     "key_file": "/app/apps/backend/keys/key.pem",
     "namespace": payload["namespace"],
@@ -304,7 +371,7 @@ if demo_schemas:
         codes = oracle_error_codes(demo_load.stderr)
         detail = f": {codes}" if codes else ""
         raise RuntimeError(f"Demo data load failed{detail}")
-    print(demo_load.stdout.decode("utf-8").rstrip())
+    print("Selected demo data loaded.")
 
 setup_status = request_json("GET", "/setup/check")
 if setup_status.get("completed") is not True:
@@ -327,11 +394,13 @@ if selected_demos:
         timeout=350,
     )
     if demo_check.returncode:
-        raise RuntimeError(demo_check.stderr.decode("utf-8").strip() or "Select AI demo verification failed")
-    print(demo_check.stdout.decode("utf-8").rstrip())
+        codes = oracle_error_codes(demo_check.stderr)
+        detail = f": {codes}" if codes else ""
+        raise RuntimeError(f"Select AI demo verification failed{detail}")
+    print("Selected demo queries and starter questions verified.")
 
 summary = {
-    "application_url": "http://[PUBLIC-IP]",
+    "application_url": "http://127.0.0.1:8080",
     "login_user": secrets["APPLICATION_USERNAME"],
     "database_user": app_agent_user,
     "wallet_dsn": dsn,
@@ -349,11 +418,10 @@ PY
 cat >/home/opc/startup_info.txt <<'INFO'
 Select AI Analyzer is ready.
 
-Application URL: http://[PUBLIC-IP]
-SSH user: opc
+Application: http://127.0.0.1:8080 through the viewer SSH tunnel.
 Container: select-ai-analyzer
 Setup flow: automated by CloudTechNext after Resource Manager Apply.
-Persistent runtime: /opt/cloudtechnext/select-ai-analyzer/runtime
+Persistent runtime: /opt/cloudtechnext/select-ai-analyzer-runtime
 
 Useful commands:
   docker ps
@@ -363,6 +431,5 @@ INFO
 
 chown opc:opc /home/opc/startup_info.txt
 sudo mkdir -p /var/local
-sudo touch /var/local/select-ai-analyzer-setup.done
-sudo chown opc:opc /var/local/select-ai-analyzer-setup.done
 cat /home/opc/startup_info.txt
+sudo touch "$SETUP_DONE"
